@@ -32,6 +32,24 @@ function createTestStage(id: string) {
 }
 
 describe("I want to use type-safe stage IDs", () => {
+  it("rejects distinct stage IDs that normalize to the same constant", () => {
+    const workflow = new WorkflowBuilder(
+      "collision",
+      "Collision",
+      "Test",
+      z.object({}),
+      z.object({}),
+    )
+      .pipe(createTestStage("a_b"))
+      .pipe(createTestStage("a-b"))
+      .build();
+
+    expect(() => createStageIds(workflow)).toThrow(/"a_b".*"a-b".*"A_B"/);
+    expect(() => defineStageIds(["a-b", "a_b"])).toThrow(/"a-b".*"a_b".*"A_B"/);
+    expect(() => defineStageIds(["foo", "Foo"])).toThrow(/"foo".*"Foo".*"FOO"/);
+    expect(defineStageIds(["foo", "foo"])).toEqual({ FOO: "foo" });
+  });
+
   describe("createStageIds", () => {
     it("should create constants from workflow stages", () => {
       // Given: A workflow with multiple stages

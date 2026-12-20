@@ -92,15 +92,7 @@ function toConstantCase(stageId: string): string {
 export function createStageIds<W extends Workflow<any, any, any>>(
   workflow: W,
 ): StageIdConstants<W> {
-  const stageIds = workflow.getStageIds();
-  const result: Record<string, string> = {};
-
-  for (const id of stageIds) {
-    const key = toConstantCase(id);
-    result[key] = id;
-  }
-
-  return Object.freeze(result) as StageIdConstants<W>;
+  return stageIdConstants(workflow.getStageIds()) as StageIdConstants<W>;
 }
 
 /**
@@ -130,14 +122,24 @@ export function createStageIds<W extends Workflow<any, any, any>>(
 export function defineStageIds<const T extends readonly string[]>(
   stageIds: T,
 ): DefineStageIdsResult<T> {
+  return stageIdConstants(stageIds) as DefineStageIdsResult<T>;
+}
+
+function stageIdConstants(stageIds: readonly string[]) {
   const result: Record<string, string> = {};
 
   for (const id of stageIds) {
     const key = toConstantCase(id);
+    const previous = result[key];
+    if (previous !== undefined && previous !== id) {
+      throw new Error(
+        `Stage IDs "${previous}" and "${id}" both map to the constant "${key}"`,
+      );
+    }
     result[key] = id;
   }
 
-  return Object.freeze(result) as DefineStageIdsResult<T>;
+  return Object.freeze(result);
 }
 
 /**
