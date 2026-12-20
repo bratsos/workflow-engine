@@ -181,6 +181,54 @@ describe("kernel: run.cancel", () => {
     expect(statuses(other.workflowRunId)).toEqual(["PENDING"]);
   });
 
+  it.each([
+    "snapshot",
+    "write",
+  ])("protects a redrive when cancellation pauses before the %s", async (pause) => {
+    const workflow = createSimpleWorkflow();
+    const { kernel, jobTransport } = createTestKernel([workflow]);
+    const { workflowRunId } = await kernel.dispatch({
+      type: "run.create",
+      workflowId: workflow.id,
+      input: { data: "hello" },
+      idempotencyKey: "redrive",
+    });
+    await kernel.dispatch({ type: "run.claimPending", workerId: "worker" });
+    const original = jobTransport.getAllJobs()[0]!.id;
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    if (pause === "snapshot") {
+      const read = jobTransport.getJobsByWorkflowRun.bind(jobTransport);
+      jobTransport.getJobsByWorkflowRun = async (...args) => {
+        jobTransport.getJobsByWorkflowRun = read;
+        entered.resolve();
+        await resume.promise;
+        return read(...args);
+      };
+    } else {
+      const cancel = jobTransport.cancelByRun.bind(jobTransport);
+      jobTransport.cancelByRun = async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return cancel(...args);
+      };
+    }
+
+    const pending = kernel.dispatch({ type: "run.cancel", workflowRunId });
+    await entered.promise;
+    await kernel.dispatch({
+      type: "run.redrive",
+      workflowRunId,
+      from: { kind: "start" },
+    });
+    resume.resolve();
+    await pending;
+    const jobs = jobTransport.getAllJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.id).not.toBe(original);
+    expect(jobs[0]!.status).toBe("PENDING");
+  });
+
   it("leaves the jobs of a run alone when its transaction does not commit", async () => {
     const workflow = createSimpleWorkflow();
     const { kernel, persistence, jobTransport } = createTestKernel([workflow]);

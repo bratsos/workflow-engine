@@ -694,12 +694,17 @@ export class InMemoryJobQueue implements JobQueue {
     });
   }
 
-  async cancelByRun(workflowRunId: string): Promise<number> {
+  async cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number> {
+    const ids = jobIds && new Set(jobIds);
     const now = this.now();
     let count = 0;
     for (const job of this.jobs.values()) {
       if (
         job.workflowRunId === workflowRunId &&
+        (!ids || ids.has(job.id)) &&
         (job.status === "PENDING" || job.status === "SUSPENDED")
       ) {
         const updated: JobRecord = {

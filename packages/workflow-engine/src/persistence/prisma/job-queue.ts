@@ -1336,10 +1336,15 @@ export class PrismaJobQueue implements JobQueue {
   /**
    * Cancel all pending/suspended jobs for a workflow run.
    */
-  async cancelByRun(workflowRunId: string): Promise<number> {
+  async cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number> {
+    if (jobIds?.length === 0) return 0;
     const result = await this.prisma.jobQueue.updateMany({
       where: {
         workflowRunId,
+        ...(jobIds && { id: { in: [...jobIds] } }),
         status: {
           in: [this.enums.status("PENDING"), this.enums.status("SUSPENDED")],
         },

@@ -1479,10 +1479,14 @@ export interface JobQueue {
   expireExplicitDeadlines?(): Promise<number>;
 
   /**
-   * Cancel all pending/suspended jobs for a workflow run.
-   * Returns count of cancelled jobs.
+   * Cancel pending and suspended jobs for the run. When jobIds is supplied,
+   * match only those IDs in the write, so a redrive's new jobs are safe.
+   * An empty list matches nothing. Returns the number cancelled.
    */
-  cancelByRun(workflowRunId: string): Promise<number>;
+  cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number>;
 
   /**
    * Get all job rows for a workflow run (any status). Used to detect

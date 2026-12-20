@@ -750,8 +750,8 @@ export function createSpillingJobTransport(
     ) => transport.fail(jobId, error, shouldRetry, fence),
     releaseStaleJobs: (staleThresholdMs?: number) =>
       transport.releaseStaleJobs(staleThresholdMs),
-    cancelByRun: (workflowRunId: string) =>
-      transport.cancelByRun(workflowRunId),
+    cancelByRun: (workflowRunId, jobIds) =>
+      transport.cancelByRun(workflowRunId, jobIds),
     touchJob: (jobId, leaseMs, fence) =>
       transport.touchJob(jobId, leaseMs, fence),
     // Optional methods are forwarded only when the wrapped transport

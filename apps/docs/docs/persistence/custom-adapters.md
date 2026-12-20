@@ -112,7 +112,7 @@ class MyCustomJobQueue implements JobQueue {
   async releaseStaleJobs(staleThresholdMs?: number): Promise<number> { ... }
   async expireRunawayJobs(absoluteTimeoutMs: number): Promise<number> { ... } // optional, absolute lease tier
   async expireExplicitDeadlines(): Promise<number> { ... } // optional, used with a zero host fallback
-  async cancelByRun(workflowRunId: string): Promise<number> { ... }
+  async cancelByRun(workflowRunId: string, jobIds?: readonly string[]): Promise<number> { ... }
   async getJobsByWorkflowRun(workflowRunId: string): Promise<JobRecord[]> { ... }
   async touchJob(jobId: string): Promise<void> { ... } // Heartbeat lock
   async getJobStats(): Promise<JobQueueStats> { ... } // optional, see "Active-work stats"
@@ -123,6 +123,8 @@ class MyCustomJobQueue implements JobQueue {
 ```
 
 The single-job `enqueue` was removed from the port in 1.0 (`enqueueParallel([job])` is the replacement). `enqueueParallel` must be idempotent on `(workflowRunId, stageId)` — replace any row already queued for the pair and reset its attempt, status, worker, lock and error — and `deleteByRunAndStages` retires the rows of stage records a redrive deletes. Both are in the conformance suite.
+
+Give each replacement job a fresh ID. When `cancelByRun` receives `jobIds`, restrict the write to pending or suspended jobs in that run whose IDs are listed. An empty list matches nothing. Omitting the list targets all pending or suspended jobs in the run. This lets a cancellation finish after a redrive without cancelling its replacement jobs.
 
 #### Declining a job: `dequeue(options)` and `defer`
 

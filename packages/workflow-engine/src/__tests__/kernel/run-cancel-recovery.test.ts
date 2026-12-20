@@ -639,10 +639,18 @@ for (const vendor of ["google", "anthropic"] as const) {
           const h = await setup(`exact-${vendor}-${point}-${recovery}`, vendor);
           await h.execute();
           const getRun = h.persistence.getRun.bind(h.persistence);
-          let reads = 0;
           if (point === "hold") {
             h.persistence.getRun = async (id) => {
-              if (++reads === 4) throw new Error("process died after hold");
+              // Interrupt the generation check immediately after the hold,
+              // regardless of how many reads the earlier job sweep needed.
+              const result = (await h.row())?.result;
+              if (
+                result &&
+                typeof result === "object" &&
+                "cancelFence" in result
+              ) {
+                throw new Error("process died after hold");
+              }
               return getRun(id);
             };
           } else {

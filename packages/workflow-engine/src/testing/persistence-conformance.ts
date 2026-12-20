@@ -2997,6 +2997,17 @@ export function jobQueueConformanceSuite(
         expect(await queue.dequeue()).not.toBeNull();
       });
 
+      it("scopes cancellation to the observed jobs of a run", async () => {
+        const workflowRunId = "scoped-cancel";
+        const ids = await queue.enqueueParallel([
+          createJobInput({ workflowRunId, stageId: "old" }),
+          createJobInput({ workflowRunId, stageId: "new" }),
+        ]);
+        expect(await queue.cancelByRun(workflowRunId, [])).toBe(0);
+        expect(await queue.cancelByRun(workflowRunId, [ids[0]!])).toBe(1);
+        expect((await queue.dequeue())?.jobId).toBe(ids[1]);
+      });
+
       it("defers a claimed job without spending its attempt", async () => {
         if (!queue.defer) return;
         await queue.enqueueParallel([
