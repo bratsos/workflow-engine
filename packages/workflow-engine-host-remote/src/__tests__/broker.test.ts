@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Broker } from "../broker/broker.js";
 import { InMemoryBrokerStore } from "../broker/store.js";
 import { InMemoryObjectStore } from "../object-store.js";
@@ -38,6 +38,19 @@ const submitReq = {
   pollInterval: 100,
   maxWaitTime: 10_000,
 };
+
+// Allow another operation to commit between the broker read and its write.
+function pauseNextWrite(store: InMemoryBrokerStore) {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const write = store.compareAndSet.bind(store);
+  vi.spyOn(store, "compareAndSet").mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return write(...args);
+  });
+  return { entered: entered.promise, resume: resume.resolve };
+}
 
 async function assignedTask() {
   const fixture = build();
@@ -195,6 +208,23 @@ describe("Broker", () => {
     expect(await broker.poll(taskId)).toMatchObject({
       state: "reported",
       outcome: { output: winner },
+    });
+  });
+
+  it("fences a report if the task is reassigned before its write", async () => {
+    const { broker, store, taskId, lease, report, set } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const late = report("stale");
+    await gate.entered;
+    await broker.poll(taskId);
+    const next = await lease("second");
+    gate.resume();
+    await expect(late).rejects.toThrow(/fenced/);
+    expect(await store.get(taskId)).toMatchObject({
+      status: "ASSIGNED",
+      leaseToken: next!.leaseToken,
+      report: null,
     });
   });
 

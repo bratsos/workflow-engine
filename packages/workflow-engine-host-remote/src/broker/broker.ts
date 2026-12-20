@@ -172,10 +172,13 @@ export class Broker {
     }
     const accepted = await this.store.compareAndSet(
       task.taskId,
-      { status: "ASSIGNED" },
+      { status: "ASSIGNED", leaseToken: req.leaseToken },
       { status: "REPORTED", report: req },
     );
-    if (!accepted) throw new Error(`task ${task.taskId} is no longer ASSIGNED`);
+    if (!accepted)
+      throw new Error(
+        `lease fenced: task ${task.taskId} is no longer ASSIGNED to this token`,
+      );
   }
 
   /**
