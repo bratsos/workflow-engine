@@ -402,6 +402,7 @@ export function createKernel(config: KernelConfig): Kernel {
     fn: (acquiredAt?: Date) => Promise<R>,
     completedInTransaction: () => boolean = () => false,
     workflowRunId?: string,
+    canReplay?: (result: unknown) => boolean,
   ): Promise<R> {
     if (!key) return fn();
 
@@ -409,6 +410,7 @@ export function createKernel(config: KernelConfig): Kernel {
     const acquired = await persistence.acquireIdempotencyKey(key, commandType, {
       now: acquiredAt,
       staleInProgressAfterMs: idempotencyStaleInProgressMs,
+      ...(canReplay && { canReplay }),
       // Stamped now, so erasing the run erases the key while in progress.
       ...(workflowRunId !== undefined ? { workflowRunId } : {}),
     });
@@ -422,7 +424,10 @@ export function createKernel(config: KernelConfig): Kernel {
 
     try {
       const result = await fn(acquiredAt);
-      if (!completedInTransaction()) {
+      if (completedInTransaction()) return result;
+      if (canReplay?.(result) === false) {
+        await persistence.releaseIdempotencyKey(key, commandType, acquiredAt);
+      } else {
         await persistence.completeIdempotencyKey(
           key,
           commandType,
@@ -569,6 +574,10 @@ export function createKernel(config: KernelConfig): Kernel {
         },
         undefined,
         command.workflowRunId,
+        // A version refusal is local to this build. Defer refunds the
+        // attempt, so a matching host will dispatch the very same key.
+        (result) =>
+          (result as JobExecuteResult | null)?.ghostReason !== "version",
       );
     }
 

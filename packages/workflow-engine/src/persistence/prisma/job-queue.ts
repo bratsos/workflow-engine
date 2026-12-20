@@ -491,7 +491,8 @@ export class PrismaJobQueue implements JobQueue {
       //
       // `startedAt` comes back through `RETURNING` because it is the fence a
       // worker hands to `complete`/`fail`/`suspend`; the application no
-      // longer knows the value it wrote.
+      // longer knows the value it wrote. Defer can refund an attempt, so
+      // advance the previous stamp even for a same-millisecond claim.
       //
       // The fair variant below excludes any group that already holds
       // `maxConcurrentPerGroup` RUNNING jobs, which is pg-boss v12's
@@ -534,7 +535,7 @@ export class PrismaJobQueue implements JobQueue {
           status = 'RUNNING',
           "workerId" = ${this.workerId},
           "lockedAt" = (now() AT TIME ZONE 'UTC'),
-          "startedAt" = (now() AT TIME ZONE 'UTC'),
+          "startedAt" = GREATEST(now() AT TIME ZONE 'UTC', "startedAt" + interval '1 millisecond'),
           "leaseExpiresAt" = (now() AT TIME ZONE 'UTC')
             + "leaseTimeoutMs" * interval '1 millisecond',
           "absoluteExpiresAt" = (now() AT TIME ZONE 'UTC')
@@ -586,7 +587,7 @@ export class PrismaJobQueue implements JobQueue {
           status = 'RUNNING',
           "workerId" = ${this.workerId},
           "lockedAt" = (now() AT TIME ZONE 'UTC'),
-          "startedAt" = (now() AT TIME ZONE 'UTC'),
+          "startedAt" = GREATEST(now() AT TIME ZONE 'UTC', "startedAt" + interval '1 millisecond'),
           "leaseExpiresAt" = (now() AT TIME ZONE 'UTC')
             + "leaseTimeoutMs" * interval '1 millisecond',
           "absoluteExpiresAt" = (now() AT TIME ZONE 'UTC')
@@ -826,7 +827,7 @@ export class PrismaJobQueue implements JobQueue {
           SET status = 'RUNNING',
               "workerId" = $5,
               "lockedAt" = (statement_timestamp() AT TIME ZONE 'UTC'),
-              "startedAt" = (statement_timestamp() AT TIME ZONE 'UTC'),
+              "startedAt" = GREATEST(statement_timestamp() AT TIME ZONE 'UTC', "startedAt" + interval '1 millisecond'),
               "leaseExpiresAt" = (statement_timestamp() AT TIME ZONE 'UTC')
                 + "leaseTimeoutMs" * interval '1 millisecond',
               "absoluteExpiresAt" = (statement_timestamp() AT TIME ZONE 'UTC')
@@ -863,6 +864,7 @@ export class PrismaJobQueue implements JobQueue {
   ): Promise<DequeueResult | null> {
     type Candidate = {
       id: string;
+      startedAt: Date | null;
       workflowId: string | null;
       leaseTimeoutMs: number | null;
       absoluteTimeoutMs: number | null;
@@ -871,7 +873,7 @@ export class PrismaJobQueue implements JobQueue {
     const key = `COALESCE(j."workflowId", json_extract(j.payload, '$._workflowId'))`;
     const bucket = `COALESCE(':' || ${key}, '')`;
     const from = `"job_queue" j${indexed ? ` INDEXED BY "${WORKFLOW_CLAIM_INDEX}"` : ""}`;
-    const columns = `j.id, j."leaseTimeoutMs", j."absoluteTimeoutMs", ${key} AS "workflowId"`;
+    const columns = `j.id, j."startedAt", j."leaseTimeoutMs", j."absoluteTimeoutMs", ${key} AS "workflowId"`;
     const candidates = `
       SELECT ${indexed ? "j.id" : columns} FROM ${from}
       WHERE j.status = 'PENDING'
@@ -921,6 +923,7 @@ export class PrismaJobQueue implements JobQueue {
         {
           id: "text",
           workflowId: "text",
+          startedAt: "timestamp",
           leaseTimeoutMs: "int",
           absoluteTimeoutMs: "int",
         },
@@ -949,6 +952,7 @@ export class PrismaJobQueue implements JobQueue {
             "leaseExpiresAt" = ${stamps.leaseExpiresAt}, "absoluteExpiresAt" = ${stamps.absoluteExpiresAt},
             "updatedAt" = ${now}
         WHERE id = ${candidate.id} AND status = 'PENDING'
+          AND "startedAt" IS ${candidate.startedAt}
           AND ("nextPollAt" IS NULL OR "nextPollAt" <= ${now})
           AND (${cap} IS NULL OR (
             (SELECT count(*) FROM "job_queue" q WHERE q.status = 'RUNNING'
@@ -963,9 +967,7 @@ export class PrismaJobQueue implements JobQueue {
       const job = await this.prisma.jobQueue.findUnique({
         where: { id: claimed.id },
       });
-      return job
-        ? this.sqliteClaimResult(job, now, options.leaseTimeoutMs)
-        : null;
+      return job ? this.sqliteClaimResult(job, options.leaseTimeoutMs) : null;
     }
     return null;
   }
@@ -1027,6 +1029,7 @@ export class PrismaJobQueue implements JobQueue {
         where: {
           id: job.id,
           status: this.enums.status("PENDING"),
+          startedAt: job.startedAt,
         },
         data: {
           status: this.enums.status("RUNNING"),
@@ -1048,7 +1051,7 @@ export class PrismaJobQueue implements JobQueue {
       });
 
       return claimedJob
-        ? this.sqliteClaimResult(claimedJob, now, hostLeaseMs)
+        ? this.sqliteClaimResult(claimedJob, hostLeaseMs)
         : null;
     } catch (error) {
       logger.caught("Error dequeuing job:", error, { workerId: this.workerId });
@@ -1058,7 +1061,6 @@ export class PrismaJobQueue implements JobQueue {
 
   private sqliteClaimResult(
     claimedJob: DequeuedJobRow,
-    now: Date,
     hostLeaseMs?: number,
   ): DequeueResult {
     const leaseMs = claimedJob.leaseTimeoutMs ?? hostLeaseMs;
@@ -1103,18 +1105,27 @@ export class PrismaJobQueue implements JobQueue {
               : {}),
           }
         : {}),
-      startedAt: now,
+      startedAt: claimedJob.startedAt,
     };
   }
 
   private sqliteClaimTimestamps(
-    job: { leaseTimeoutMs: number | null; absoluteTimeoutMs: number | null },
+    job: {
+      startedAt: Date | null;
+      leaseTimeoutMs: number | null;
+      absoluteTimeoutMs: number | null;
+    },
     now: Date,
   ) {
     const leaseMs = job.leaseTimeoutMs;
     return {
       lockedAt: now,
-      startedAt: now,
+      // Compare the old stamp in the UPDATE as well. A competing worker
+      // may have claimed and deferred the same row since our read.
+      startedAt:
+        job.startedAt && job.startedAt >= now
+          ? new Date(job.startedAt.getTime() + 1)
+          : now,
       leaseExpiresAt:
         leaseMs == null ? null : new Date(now.getTime() + leaseMs),
       absoluteExpiresAt:
@@ -1336,10 +1347,15 @@ export class PrismaJobQueue implements JobQueue {
   /**
    * Cancel all pending/suspended jobs for a workflow run.
    */
-  async cancelByRun(workflowRunId: string): Promise<number> {
+  async cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number> {
+    if (jobIds?.length === 0) return 0;
     const result = await this.prisma.jobQueue.updateMany({
       where: {
         workflowRunId,
+        ...(jobIds && { id: { in: [...jobIds] } }),
         status: {
           in: [this.enums.status("PENDING"), this.enums.status("SUSPENDED")],
         },

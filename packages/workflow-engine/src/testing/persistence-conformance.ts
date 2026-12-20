@@ -2442,6 +2442,44 @@ export function persistenceConformanceSuite(
         }
       });
 
+      it("allows one dispatcher to replace an obsolete cached outcome", async () => {
+        const key = "version-refusal";
+        const type = "job.execute";
+        await persistence.acquireIdempotencyKey(key, type);
+        await persistence.completeIdempotencyKey(
+          key,
+          type,
+          {
+            outcome: "failed",
+            ghost: true,
+            ghostReason: "version",
+          },
+          null,
+        );
+        const options = {
+          canReplay: (result: unknown) =>
+            (result as { ghostReason?: string }).ghostReason !== "version",
+        };
+        const acquire = () =>
+          persistence.acquireIdempotencyKey(key, type, options);
+        const claims = await Promise.all([acquire(), acquire()]);
+        expect(claims.map((claim) => claim.status).sort()).toEqual([
+          "acquired",
+          "in_progress",
+        ]);
+
+        await persistence.completeIdempotencyKey(
+          key,
+          type,
+          { outcome: "completed" },
+          null,
+        );
+        expect(await acquire()).toEqual({
+          status: "replay",
+          result: { outcome: "completed" },
+        });
+      });
+
       it("should release key back to available after failure", async () => {
         await persistence.acquireIdempotencyKey("idem-key-1", "run.create");
         await persistence.releaseIdempotencyKey("idem-key-1", "run.create");
@@ -2995,6 +3033,28 @@ export function jobQueueConformanceSuite(
         ]);
         expect(await queue.dequeue({ serves: [] })).toBeNull();
         expect(await queue.dequeue()).not.toBeNull();
+      });
+
+      it("scopes cancellation to the observed jobs of a run", async () => {
+        const workflowRunId = "scoped-cancel";
+        const ids = await queue.enqueueParallel([
+          createJobInput({ workflowRunId, stageId: "old" }),
+          createJobInput({ workflowRunId, stageId: "new" }),
+        ]);
+        expect(await queue.cancelByRun(workflowRunId, [])).toBe(0);
+        expect(await queue.cancelByRun(workflowRunId, [ids[0]!])).toBe(1);
+        expect((await queue.dequeue())?.jobId).toBe(ids[1]);
+      });
+
+      it("rejects the old fence after immediately reclaiming a deferred job", async () => {
+        if (!queue.defer) return;
+        await queue.enqueueParallel([createJobInput({ stageId: "reclaimed" })]);
+        const first = (await queue.dequeue())!;
+        await queue.defer(first.jobId, new Date(0), "shutdown", first);
+        const second = (await queue.dequeue())!;
+        expect(second.attempt).toBe(first.attempt);
+        expect(await queue.complete(first.jobId, first)).toBe("superseded");
+        expect(await queue.complete(second.jobId, second)).toBe("acknowledged");
       });
 
       it("defers a claimed job without spending its attempt", async () => {

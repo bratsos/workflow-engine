@@ -27,7 +27,17 @@ export interface TaskRecord {
   artifactPrefix?: string; // Revision 5: stored so prefixFor() uses it
 }
 
+type TaskCondition = Pick<TaskRecord, "status" | "leaseToken"> &
+  Partial<Pick<TaskRecord, "leasedAt">>;
+
 export interface BrokerStore {
+  /** Atomically apply the patch only if the task still matches every expected field. */
+  compareAndSet(
+    taskId: string,
+    expected: TaskCondition,
+    patch: Partial<TaskRecord>,
+  ): Promise<boolean>;
+  /** Insert once. Reject a duplicate task ID without replacing its record. */
   create(rec: TaskRecord): Promise<void>;
   get(taskId: string): Promise<TaskRecord | null>;
   update(taskId: string, patch: Partial<TaskRecord>): Promise<void>;
@@ -63,6 +73,23 @@ export class InMemoryBrokerStore implements BrokerStore {
     const t = this.tasks.get(taskId);
     if (!t) throw new Error(`task ${taskId} not found`);
     this.tasks.set(taskId, { ...t, ...patch });
+  }
+
+  async compareAndSet(
+    taskId: string,
+    expected: TaskCondition,
+    patch: Partial<TaskRecord>,
+  ): Promise<boolean> {
+    const task = this.tasks.get(taskId);
+    if (
+      !task ||
+      task.status !== expected.status ||
+      task.leaseToken !== expected.leaseToken ||
+      (expected.leasedAt !== undefined && task.leasedAt !== expected.leasedAt)
+    )
+      return false;
+    this.tasks.set(taskId, { ...task, ...patch });
+    return true;
   }
 
   async claimNext(

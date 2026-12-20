@@ -239,6 +239,14 @@ export default {
 | `InMemoryBrokerStore` | In-memory task table for the broker |
 | `InMemoryObjectStore` | In-memory presigner + BlobStore for dev/tests |
 
+## Custom broker stores
+
+Implement `BrokerStore.compareAndSet(taskId, expected, patch)` as one atomic write. Apply the patch only if every supplied field in `expected` matches the current task. Return `true` when the write succeeds and `false` for a missing task or a mismatch. In a database, use one conditional update and check the affected row count. Separate reads and writes allow two reports to complete the same task.
+
+The condition includes `status` and `leaseToken`. When it also includes `leasedAt`, compare the exact timestamp so a stale poll cannot release a refreshed lease. An explicit `null` must match a stored `null`.
+
+Enforce uniqueness of `taskId` in `create`. Reject a duplicate without changing the existing task. The broker reads back the original deadline for the caller.
+
 ## Supported / Limitations
 
 ### Supported

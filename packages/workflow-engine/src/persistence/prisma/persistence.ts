@@ -2537,6 +2537,8 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     options?: {
       now?: Date;
       staleInProgressAfterMs?: number;
+      /** Atomically reacquire an obsolete cached result if this returns false. */
+      canReplay?: (result: unknown) => boolean;
       workflowRunId?: string;
     },
   ): ReturnType<WorkflowPersistence["acquireIdempotencyKey"]> {
@@ -2584,7 +2586,22 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     }
 
     if (!isInProgressResult(existing.result)) {
-      return { status: "replay", result: existing.result };
+      if (options?.canReplay?.(existing.result) !== false) {
+        return { status: "replay", result: existing.result };
+      }
+      // Older builds cached version refusals. Only replace that exact
+      // result, never a concurrent winner's acquisition or completion.
+      const reclaimed = await this.prisma.idempotencyKey.updateMany({
+        where: {
+          id: existing.id,
+          createdAt: existing.createdAt,
+          result: { equals: existing.result },
+        },
+        data: { createdAt: row.createdAt, result: row.result },
+      });
+      return reclaimed.count > 0
+        ? { status: "acquired" }
+        : { status: "in_progress" };
     }
 
     // The key is stuck `in_progress` (e.g. a previous dispatcher crashed

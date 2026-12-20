@@ -112,7 +112,7 @@ class MyCustomJobQueue implements JobQueue {
   async releaseStaleJobs(staleThresholdMs?: number): Promise<number> { ... }
   async expireRunawayJobs(absoluteTimeoutMs: number): Promise<number> { ... } // optional, absolute lease tier
   async expireExplicitDeadlines(): Promise<number> { ... } // optional, used with a zero host fallback
-  async cancelByRun(workflowRunId: string): Promise<number> { ... }
+  async cancelByRun(workflowRunId: string, jobIds?: readonly string[]): Promise<number> { ... }
   async getJobsByWorkflowRun(workflowRunId: string): Promise<JobRecord[]> { ... }
   async touchJob(jobId: string): Promise<void> { ... } // Heartbeat lock
   async getJobStats(): Promise<JobQueueStats> { ... } // optional, see "Active-work stats"
@@ -123,6 +123,8 @@ class MyCustomJobQueue implements JobQueue {
 ```
 
 The single-job `enqueue` was removed from the port in 1.0 (`enqueueParallel([job])` is the replacement). `enqueueParallel` must be idempotent on `(workflowRunId, stageId)` — replace any row already queued for the pair and reset its attempt, status, worker, lock and error — and `deleteByRunAndStages` retires the rows of stage records a redrive deletes. Both are in the conformance suite.
+
+Give each replacement job a fresh ID. When `cancelByRun` receives `jobIds`, restrict the write to pending or suspended jobs in that run whose IDs are listed. An empty list matches nothing. Omitting the list targets all pending or suspended jobs in the run. This lets a cancellation finish after a redrive without cancelling its replacement jobs.
 
 #### Declining a job: `dequeue(options)` and `defer`
 
@@ -144,13 +146,17 @@ budget takes the job row terminal in about fifteen seconds. Declining work
 is not failing it. `defer` is optional; without it the host falls back to
 `fail(..., true)`, which is correct but bounded by the budget.
 
+The kernel releases the idempotency key for a version refusal. To handle refusals already cached by older hosts, check `options.canReplay?.(result)` in `acquireIdempotencyKey`. If the predicate returns `false`, atomically replace that exact cached result with an in-progress acquisition. Only one caller can win. Keep the usual replay behavior when the predicate is absent or returns `true`.
+
 #### Fenced acknowledgements
+
+A deferred job can be reclaimed with the same attempt number. Advance `startedAt` by at least one millisecond from the previous claim when necessary to keep the fence unique. Return the timestamp stored by the claim.
 
 `dequeue()` returns a `startedAt` alongside `attempt`: together they are the
 *attempt stamp* of that claim. A worker that stalls long enough for
 `releaseStaleJobs` to rescue its job — and for a second worker to claim it —
 must not be able to mark the newer attempt COMPLETED or FAILED when it
-finally wakes up. `complete`, `fail` and `suspend` therefore accept an
+finally wakes up. `complete`, `fail`, `suspend` and `defer` therefore accept an
 optional `JobAckFence` (`{ startedAt, attempt }`, taken straight from the
 `DequeueResult`) and must condition the write on the job still being the
 `RUNNING` attempt that fence describes:

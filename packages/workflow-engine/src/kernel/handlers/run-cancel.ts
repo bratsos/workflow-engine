@@ -24,9 +24,9 @@
  * when dequeued; a SUSPENDED job is never dequeued, so it stays SUSPENDED until
  * `run.purge`.
  *
- * `run.redrive` accepts a CANCELLED run, so one that lands in that window is
- * undone: the run ends RUNNING with its new job CANCELLED, and
- * `run.reapStuck` re-enqueues the job later.
+ * `run.redrive` can reopen the run in that window. Read the job IDs before
+ * rechecking the generation, then scope the write to those IDs. A redrive
+ * after the check deletes the old jobs and enqueues new IDs.
  *
  * PROVIDER BATCHES. A batch is billed from the moment the provider accepts it,
  * so the batches a run's `ctx.step.ai.map` steps created (and the ones a
@@ -163,7 +163,21 @@ export async function handleRunCancel(
       let jobsFailed = false;
       let jobsError: unknown;
       try {
-        await postDeps.jobTransport.cancelByRun(command.workflowRunId);
+        const { workflowRunId } = command;
+        const jobs = await postDeps.jobTransport.getJobsByWorkflowRun(
+          workflowRunId,
+          { includePayload: false },
+        );
+        const current = await postDeps.persistence.getRun(workflowRunId);
+        if (
+          current?.status === "CANCELLED" &&
+          current.redriveCount === generation
+        ) {
+          await postDeps.jobTransport.cancelByRun(
+            workflowRunId,
+            jobs.map((job) => job.id),
+          );
+        }
       } catch (error) {
         jobsFailed = true;
         jobsError = error;

@@ -732,12 +732,9 @@ export interface JobAckFence {
   /** `DequeueResult.startedAt` from the claim being acknowledged. */
   startedAt: Date;
   /**
-   * `DequeueResult.attempt` from the same claim. The stamp alone is the
-   * Oban predicate, but our timestamps are `timestamp(3)` — two claims
-   * landing in the same millisecond would share a stamp. `attempt`
-   * strictly increases on every claim, so the pair identifies exactly one
-   * attempt at any resolution. It costs one more term in the same WHERE
-   * clause and still no extra column.
+   * `DequeueResult.attempt` from the same claim. A defer refunds the
+   * attempt, so the next claim must advance `startedAt` even within the
+   * same millisecond. The pair must identify exactly one claim.
    */
   attempt: number;
 }
@@ -1219,6 +1216,8 @@ export interface PersistenceCore {
     options?: {
       now?: Date;
       staleInProgressAfterMs?: number;
+      /** Atomically reacquire an obsolete cached result if this returns false. */
+      canReplay?: (result: unknown) => boolean;
       workflowRunId?: string;
     },
   ): Promise<
@@ -1479,10 +1478,14 @@ export interface JobQueue {
   expireExplicitDeadlines?(): Promise<number>;
 
   /**
-   * Cancel all pending/suspended jobs for a workflow run.
-   * Returns count of cancelled jobs.
+   * Cancel pending and suspended jobs for the run. When jobIds is supplied,
+   * match only those IDs in the write, so a redrive's new jobs are safe.
+   * An empty list matches nothing. Returns the number cancelled.
    */
-  cancelByRun(workflowRunId: string): Promise<number>;
+  cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number>;
 
   /**
    * Get all job rows for a workflow run (any status). Used to detect

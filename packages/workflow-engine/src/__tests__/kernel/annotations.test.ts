@@ -21,7 +21,14 @@ import {
   defineStage,
 } from "../../core/stage-factory.js";
 import { WorkflowBuilder } from "../../core/workflow.js";
+import { normalizeAnnotateArgs } from "../../kernel/helpers/annotation-buffer.js";
 import { createTestKernel } from "../utils/index.js";
+
+it("treats a missing annotation argument as an empty batch", () => {
+  expect(normalizeAnnotateArgs([])).toEqual([]);
+  expect(normalizeAnnotateArgs([null])).toEqual([]);
+  expect(normalizeAnnotateArgs([undefined])).toEqual([]);
+});
 
 const simpleSchema = z.object({ data: z.string() });
 

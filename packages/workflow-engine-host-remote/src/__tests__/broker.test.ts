@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Broker } from "../broker/broker.js";
 import { InMemoryBrokerStore } from "../broker/store.js";
 import { InMemoryObjectStore } from "../object-store.js";
@@ -38,6 +38,38 @@ const submitReq = {
   pollInterval: 100,
   maxWaitTime: 10_000,
 };
+
+// Allow another operation to commit between the broker read and its write.
+function pauseNextWrite(store: InMemoryBrokerStore) {
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const write = store.compareAndSet.bind(store);
+  vi.spyOn(store, "compareAndSet").mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return write(...args);
+  });
+  return { entered: entered.promise, resume: resume.resolve };
+}
+
+async function assignedTask() {
+  const fixture = build();
+  const { broker } = fixture;
+  const { taskId } = await broker.submit(submitReq);
+  const lease = (workerId: string) =>
+    broker.lease({ workerId, stageIds: ["download"], stageCodeVersion: "v1" });
+  const { leaseToken } = (await lease("first"))!;
+  const report = (output: string) =>
+    broker.report({
+      taskId,
+      leaseToken,
+      outcome: { kind: "completed", output },
+      logs: [],
+      annotations: [],
+      progress: [],
+    });
+  return { ...fixture, taskId, leaseToken, lease, report };
+}
 
 describe("Broker", () => {
   it("submit → lease hands out a task with a fencing token and a scoped grant", async () => {
@@ -166,6 +198,124 @@ describe("Broker", () => {
     };
     await broker.report(reportReq); // first report succeeds
     await expect(broker.report(reportReq)).rejects.toThrow(/ASSIGNED/i); // second report with same token rejected
+  });
+
+  it("accepts exactly one concurrent report for a lease", async () => {
+    const { broker, taskId, report } = await assignedTask();
+    const results = await Promise.allSettled([report("left"), report("right")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const winner = results[0].status === "fulfilled" ? "left" : "right";
+    expect(await broker.poll(taskId)).toMatchObject({
+      state: "reported",
+      outcome: { output: winner },
+    });
+  });
+
+  it("fences a report if the task is reassigned before its write", async () => {
+    const { broker, store, taskId, lease, report, set } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const late = report("stale");
+    await gate.entered;
+    await broker.poll(taskId);
+    const next = await lease("second");
+    gate.resume();
+    await expect(late).rejects.toThrow(/fenced/);
+    expect(await store.get(taskId)).toMatchObject({
+      status: "ASSIGNED",
+      leaseToken: next!.leaseToken,
+      report: null,
+    });
+  });
+
+  it("keeps a report committed while a stale poll was releasing the task", async () => {
+    const { broker, store, taskId, set, report, lease } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const poll = broker.poll(taskId);
+    await gate.entered;
+    await report("finished");
+    gate.resume();
+
+    expect(await poll).toMatchObject({
+      state: "reported",
+      outcome: { output: "finished" },
+    });
+    expect(await lease("second")).toBeNull();
+  });
+
+  it("does not release a replacement lease on a second stale poll", async () => {
+    const { broker, store, taskId, set, lease } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const delayed = broker.poll(taskId);
+    await gate.entered;
+    expect((await broker.poll(taskId)).state).toBe("pending");
+    const next = await lease("second");
+    gate.resume();
+
+    expect((await delayed).state).toBe("assigned");
+    expect(await store.get(taskId)).toMatchObject({
+      status: "ASSIGNED",
+      leaseToken: next!.leaseToken,
+    });
+  });
+
+  it("keeps a lease refreshed between the stale check and release", async () => {
+    const { broker, store, taskId, leaseToken, set } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const poll = broker.poll(taskId);
+    await gate.entered;
+    expect(await broker.heartbeat({ taskId, leaseToken })).toEqual({
+      ok: true,
+      cancel: false,
+    });
+    gate.resume();
+    expect((await poll).state).toBe("assigned");
+    expect(await store.get(taskId)).toMatchObject({
+      leaseToken,
+      leasedAt: 2_000,
+    });
+  });
+
+  it("rejects a heartbeat if the poll released the lease first", async () => {
+    const { broker, store, taskId, leaseToken, set } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const heartbeat = broker.heartbeat({ taskId, leaseToken });
+    await gate.entered;
+    expect((await broker.poll(taskId)).state).toBe("pending");
+    gate.resume();
+    expect(await heartbeat).toEqual({ ok: false, cancel: true });
+    expect(await store.get(taskId)).toMatchObject({
+      leaseToken: null,
+      leasedAt: null,
+    });
+  });
+
+  it("returns the winning deadline to concurrent submissions of one task", async () => {
+    const { broker, store } = build();
+    const taskId = "retry";
+    const responses = await Promise.all(
+      [1000, 2000].map((deadlineAt) =>
+        broker.submit({ ...submitReq, taskId, deadlineAt }),
+      ),
+    );
+    const saved = await store.get(taskId);
+    expect(responses.map((r) => r.deadlineAt)).toEqual([
+      saved!.deadline,
+      saved!.deadline,
+    ]);
+    expect(saved!.status).toBe("PENDING");
+  });
+
+  it("propagates creation failures when no other submission succeeded", async () => {
+    const { broker, store } = build();
+    vi.spyOn(store, "create").mockRejectedValueOnce(
+      new Error("store unavailable"),
+    );
+    await expect(broker.submit(submitReq)).rejects.toThrow("store unavailable");
   });
 
   it("presigns only within the task prefix", async () => {

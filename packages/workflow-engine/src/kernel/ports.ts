@@ -452,8 +452,15 @@ export interface JobTransport {
   /** Fail RUNNING jobs with overdue explicit deadlines when the host has no default cap. */
   expireExplicitDeadlines?(): Promise<number>;
 
-  /** Cancel all pending/suspended jobs for a workflow run. Returns count cancelled. */
-  cancelByRun(workflowRunId: string): Promise<number>;
+  /**
+   * Cancel pending and suspended jobs for the run. When jobIds is supplied,
+   * match only those IDs in the write, so a redrive's new jobs are safe.
+   * An empty list matches nothing. Returns the number cancelled.
+   */
+  cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number>;
 
   /**
    * Get all job rows for a workflow run (any status). Used to detect

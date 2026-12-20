@@ -345,12 +345,18 @@ export class InMemoryJobQueue implements JobQueue {
     // Lock the job and increment attempt (matches Prisma dequeue semantics)
     const leaseMs = job.leaseTimeoutMs ?? options?.leaseTimeoutMs;
     const newAttempt = job.attempt + 1;
+    // Defer gives the attempt back. Keep the fence unique even if the
+    // clock has not advanced since the preceding claim.
+    const startedAt =
+      job.startedAt && job.startedAt >= now
+        ? new Date(job.startedAt.getTime() + 1)
+        : now;
     const updated: JobRecord = {
       ...job,
       status: "RUNNING",
       workerId: this.workerId,
       lockedAt: now,
-      startedAt: now,
+      startedAt,
       updatedAt: now,
       attempt: newAttempt,
       leaseExpiresAt:
@@ -383,7 +389,7 @@ export class InMemoryJobQueue implements JobQueue {
               : {}),
           }
         : {}),
-      startedAt: now,
+      startedAt,
     };
   }
 
@@ -474,6 +480,7 @@ export class InMemoryJobQueue implements JobQueue {
   ): Promise<JobAckOutcome> {
     const job = this.jobs.get(jobId);
     if (!job) {
+      if (fence) return "superseded";
       throw new Error(`Job not found: ${jobId}`);
     }
 
@@ -693,12 +700,17 @@ export class InMemoryJobQueue implements JobQueue {
     });
   }
 
-  async cancelByRun(workflowRunId: string): Promise<number> {
+  async cancelByRun(
+    workflowRunId: string,
+    jobIds?: readonly string[],
+  ): Promise<number> {
+    const ids = jobIds && new Set(jobIds);
     const now = this.now();
     let count = 0;
     for (const job of this.jobs.values()) {
       if (
         job.workflowRunId === workflowRunId &&
+        (!ids || ids.has(job.id)) &&
         (job.status === "PENDING" || job.status === "SUSPENDED")
       ) {
         const updated: JobRecord = {
