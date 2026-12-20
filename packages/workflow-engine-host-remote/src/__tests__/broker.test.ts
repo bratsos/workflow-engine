@@ -228,6 +228,22 @@ describe("Broker", () => {
     });
   });
 
+  it("keeps a report committed while a stale poll was releasing the task", async () => {
+    const { broker, store, taskId, set, report, lease } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const poll = broker.poll(taskId);
+    await gate.entered;
+    await report("finished");
+    gate.resume();
+
+    expect(await poll).toMatchObject({
+      state: "reported",
+      outcome: { output: "finished" },
+    });
+    expect(await lease("second")).toBeNull();
+  });
+
   it("presigns only within the task prefix", async () => {
     const { broker } = build();
     const { taskId } = await broker.submit(submitReq);

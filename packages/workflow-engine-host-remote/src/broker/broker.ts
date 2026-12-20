@@ -224,10 +224,12 @@ export class Broker {
       const deadlineError =
         task.failureError ?? "remote activity deadline exceeded";
       if (task.status !== "FAILED") {
-        await this.store.update(taskId, {
-          status: "FAILED",
-          failureError: deadlineError,
-        });
+        const expired = await this.store.compareAndSet(
+          taskId,
+          { status: task.status },
+          { status: "FAILED", failureError: deadlineError },
+        );
+        if (!expired) return this.poll(taskId);
       }
       return {
         state: "failed",
@@ -244,11 +246,13 @@ export class Broker {
       task.leasedAt !== null &&
       this.now() - task.leasedAt > this.staleLeaseMs
     ) {
-      await this.store.update(taskId, {
-        status: "PENDING",
-        leaseToken: null,
-        leasedAt: null,
-      });
+      const released = await this.store.compareAndSet(
+        taskId,
+        { status: "ASSIGNED" },
+        { status: "PENDING", leaseToken: null, leasedAt: null },
+      );
+      // A report may have won the race. Return the current state to the caller.
+      if (!released) return this.poll(taskId);
       return { state: "pending", logs: [], annotations: [], progress: [] };
     }
 
