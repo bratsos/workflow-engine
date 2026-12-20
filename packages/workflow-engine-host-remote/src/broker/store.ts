@@ -27,8 +27,8 @@ export interface TaskRecord {
   artifactPrefix?: string; // Revision 5: stored so prefixFor() uses it
 }
 
-type TaskCondition = Pick<TaskRecord, "status"> &
-  Partial<Pick<TaskRecord, "leaseToken">>;
+type TaskCondition = Pick<TaskRecord, "status" | "leaseToken"> &
+  Partial<Pick<TaskRecord, "leasedAt">>;
 
 export interface BrokerStore {
   /** Atomically apply the patch only if the task still matches every expected field. */
@@ -80,10 +80,11 @@ export class InMemoryBrokerStore implements BrokerStore {
     patch: Partial<TaskRecord>,
   ): Promise<boolean> {
     const task = this.tasks.get(taskId);
-    if (!task || task.status !== expected.status) return false;
     if (
-      expected.leaseToken !== undefined &&
-      task.leaseToken !== expected.leaseToken
+      !task ||
+      task.status !== expected.status ||
+      task.leaseToken !== expected.leaseToken ||
+      (expected.leasedAt !== undefined && task.leasedAt !== expected.leasedAt)
     )
       return false;
     this.tasks.set(taskId, { ...task, ...patch });

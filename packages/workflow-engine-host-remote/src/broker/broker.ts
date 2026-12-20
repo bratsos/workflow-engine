@@ -210,7 +210,17 @@ export class Broker {
     }
     // Refresh leasedAt — prevents the stale-lease sweep from releasing this
     // lease while the worker is actively running and heartbeating.
-    await this.store.update(task.taskId, { leasedAt: this.now() });
+    const refreshed = await this.store.compareAndSet(
+      task.taskId,
+      {
+        status: "ASSIGNED",
+        leaseToken: req.leaseToken,
+        leasedAt: task.leasedAt,
+      },
+      { leasedAt: this.now() },
+    );
+    // A concurrent refresh can win too. Recheck ownership before replying.
+    if (!refreshed) return this.heartbeat(req);
     return { ok: true, cancel: false };
   }
 
@@ -252,7 +262,11 @@ export class Broker {
     ) {
       const released = await this.store.compareAndSet(
         taskId,
-        { status: "ASSIGNED", leaseToken: task.leaseToken },
+        {
+          status: "ASSIGNED",
+          leaseToken: task.leaseToken,
+          leasedAt: task.leasedAt,
+        },
         { status: "PENDING", leaseToken: null, leasedAt: null },
       );
       // A report may have won the race. Return the current state to the caller.
