@@ -1000,7 +1000,11 @@ export class InMemoryWorkflowPersistence implements WorkflowPersistence {
   async acquireIdempotencyKey(
     key: string,
     commandType: string,
-    options?: { now?: Date; staleInProgressAfterMs?: number },
+    options?: {
+      now?: Date;
+      staleInProgressAfterMs?: number;
+      canReplay?: (result: unknown) => boolean;
+    },
   ): Promise<
     | { status: "acquired" }
     | { status: "replay"; result: unknown }
@@ -1009,7 +1013,10 @@ export class InMemoryWorkflowPersistence implements WorkflowPersistence {
     const compositeKey = this.idempotencyCompositeKey(commandType, key);
     const record = this.idempotencyKeys.get(compositeKey);
     if (record) {
-      return { status: "replay", result: record.result };
+      if (options?.canReplay?.(record.result) !== false) {
+        return { status: "replay", result: record.result };
+      }
+      this.idempotencyKeys.delete(compositeKey);
     }
     const inProgressSince = this.idempotencyInProgress.get(compositeKey);
     if (inProgressSince) {

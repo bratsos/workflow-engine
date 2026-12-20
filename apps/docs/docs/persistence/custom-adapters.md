@@ -146,6 +146,8 @@ budget takes the job row terminal in about fifteen seconds. Declining work
 is not failing it. `defer` is optional; without it the host falls back to
 `fail(..., true)`, which is correct but bounded by the budget.
 
+The kernel releases the idempotency key for a version refusal. To handle refusals already cached by older hosts, check `options.canReplay?.(result)` in `acquireIdempotencyKey`. If the predicate returns `false`, atomically replace that exact cached result with an in-progress acquisition. Only one caller can win. Keep the usual replay behavior when the predicate is absent or returns `true`.
+
 #### Fenced acknowledgements
 
 A deferred job can be reclaimed with the same attempt number. Advance `startedAt` by at least one millisecond from the previous claim when necessary to keep the fence unique. Return the timestamp stored by the claim.

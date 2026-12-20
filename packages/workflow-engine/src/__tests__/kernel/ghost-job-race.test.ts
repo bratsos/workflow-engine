@@ -216,7 +216,9 @@ describe("ghost jobs at the host seam", () => {
       .pipe(makeStage("b"))
       .build();
 
-    const { kernel, jobTransport, registry } = createTestKernel([v1]);
+    const { kernel, jobTransport, registry, persistence } = createTestKernel([
+      v1,
+    ]);
     const created = await kernel.dispatch({
       type: "run.create",
       idempotencyKey: "version-defer-1",
@@ -255,6 +257,36 @@ describe("ghost jobs at the host seam", () => {
     expect(row!.nextPollAt).not.toBeNull();
     expect(row!.nextPollAt!.getTime()).toBeGreaterThan(Date.now());
     expect(row!.attempt).toBe(0);
+
+    const key = `job:${job!.jobId}:attempt:${job!.attempt}`;
+    expect(
+      await persistence.acquireIdempotencyKey(key, "job.execute"),
+    ).toMatchObject({
+      status: "acquired",
+    });
+    // Simulate an older host that did cache the refusal.
+    await persistence.completeIdempotencyKey(
+      key,
+      "job.execute",
+      {
+        ghost: true,
+        ghostReason: "version",
+        outcome: "failed",
+      },
+      created.workflowRunId,
+    );
+
+    // A matching build receives the same job ID and attempt after the delay.
+    registry.set(v1.id, v1);
+    jobTransport.setJobNextPollAt(job!.jobId, new Date(0));
+    const retry = (await jobTransport.dequeue())!;
+    expect(retry.attempt).toBe(job!.attempt);
+    const served = await executeJobWithHeartbeat(kernel, {
+      jobTransport,
+      job: retry,
+    });
+    expect(served.outcome).toBe("completed");
+    expect(jobTransport.getJob(job!.jobId)?.status).toBe("COMPLETED");
   });
 
   it("stops re-delivering a racing job once its attempt budget is spent", async () => {

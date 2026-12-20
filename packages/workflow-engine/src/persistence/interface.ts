@@ -1216,6 +1216,8 @@ export interface PersistenceCore {
     options?: {
       now?: Date;
       staleInProgressAfterMs?: number;
+      /** Atomically reacquire an obsolete cached result if this returns false. */
+      canReplay?: (result: unknown) => boolean;
       workflowRunId?: string;
     },
   ): Promise<

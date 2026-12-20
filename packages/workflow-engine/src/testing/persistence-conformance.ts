@@ -2442,6 +2442,44 @@ export function persistenceConformanceSuite(
         }
       });
 
+      it("allows one dispatcher to replace an obsolete cached outcome", async () => {
+        const key = "version-refusal";
+        const type = "job.execute";
+        await persistence.acquireIdempotencyKey(key, type);
+        await persistence.completeIdempotencyKey(
+          key,
+          type,
+          {
+            outcome: "failed",
+            ghost: true,
+            ghostReason: "version",
+          },
+          null,
+        );
+        const options = {
+          canReplay: (result: unknown) =>
+            (result as { ghostReason?: string }).ghostReason !== "version",
+        };
+        const acquire = () =>
+          persistence.acquireIdempotencyKey(key, type, options);
+        const claims = await Promise.all([acquire(), acquire()]);
+        expect(claims.map((claim) => claim.status).sort()).toEqual([
+          "acquired",
+          "in_progress",
+        ]);
+
+        await persistence.completeIdempotencyKey(
+          key,
+          type,
+          { outcome: "completed" },
+          null,
+        );
+        expect(await acquire()).toEqual({
+          status: "replay",
+          result: { outcome: "completed" },
+        });
+      });
+
       it("should release key back to available after failure", async () => {
         await persistence.acquireIdempotencyKey("idem-key-1", "run.create");
         await persistence.releaseIdempotencyKey("idem-key-1", "run.create");
