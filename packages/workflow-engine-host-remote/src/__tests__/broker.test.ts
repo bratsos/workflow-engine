@@ -244,6 +244,23 @@ describe("Broker", () => {
     expect(await lease("second")).toBeNull();
   });
 
+  it("does not release a replacement lease on a second stale poll", async () => {
+    const { broker, store, taskId, set, lease } = await assignedTask();
+    set(2_000);
+    const gate = pauseNextWrite(store);
+    const delayed = broker.poll(taskId);
+    await gate.entered;
+    expect((await broker.poll(taskId)).state).toBe("pending");
+    const next = await lease("second");
+    gate.resume();
+
+    expect((await delayed).state).toBe("assigned");
+    expect(await store.get(taskId)).toMatchObject({
+      status: "ASSIGNED",
+      leaseToken: next!.leaseToken,
+    });
+  });
+
   it("presigns only within the task prefix", async () => {
     const { broker } = build();
     const { taskId } = await broker.submit(submitReq);
