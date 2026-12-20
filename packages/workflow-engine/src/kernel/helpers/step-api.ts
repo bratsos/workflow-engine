@@ -860,12 +860,34 @@ export function createStepApi(options: CreateStepApiOptions): StepApi {
         );
       }
 
+      const attempt = record.attempt;
+      // A cancellation can arrive while claiming, reclaiming or running the
+      // step. Fail the owned attempt without spending a retry. A lost job
+      // lease alone doesn't invalidate the step's independent ledger lease.
+      const failCancelledAttempt = async (): Promise<T> => {
+        const cancellation = abortError()!;
+        const cancelled = await commitOutcome(
+          id,
+          "running",
+          {
+            status: "failed",
+            error: cancellation.message,
+            leaseExpiresAt: null,
+          },
+          pinnedAttempt(id, attempt),
+        );
+        if (cancelled.parked) return parkedResult<T>(cancelled.record);
+        throw cancellation;
+      };
+      if (stageAbortReason(abortSignal) === "cancelled") {
+        return failCancelledAttempt();
+      }
+
       /**
        * Push this execution's lease out by `leaseMs` from now. Pinned to
        * (running, this attempt): a body whose row was already taken over
        * cannot revive its lease, and learns so through the rejection.
        */
-      const attempt = record.attempt;
       const extendLease = async (): Promise<void> => {
         const { stageRecordId, ledger } = requireLedger();
         const leaseUntil = options.clock.now().getTime() + leaseMs;
@@ -971,26 +993,8 @@ export function createStepApi(options: CreateStepApiOptions): StepApi {
         if (heartbeatTimer) clearInterval(heartbeatTimer);
       }
 
-      // A body that finished after the run was cancelled produced a result
-      // nobody will keep: the job's outcome is discarded as a ghost. Record
-      // the attempt as failed with the cancellation as its error rather
-      // than as completed, and do not spend a retry on it — there is no
-      // replay coming. A lost job lease is different: the ledger row has
-      // its own lease and compare-and-set, so the outcome is still valid.
       if (stageAbortReason(abortSignal) === "cancelled") {
-        const cancellation = abortError()!;
-        const cancelled = await commitOutcome(
-          id,
-          "running",
-          {
-            status: "failed",
-            error: cancellation.message,
-            leaseExpiresAt: null,
-          },
-          pinnedAttempt(id, attempt),
-        );
-        if (cancelled.parked) return parkedResult<T>(cancelled.record);
-        throw cancellation;
+        return failCancelledAttempt();
       }
 
       const encoded = jsonRoundTrip(value, id);

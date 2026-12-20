@@ -63,6 +63,28 @@ describe("cancellation reaches running bodies", () => {
     expect(run?.status).toBe("CANCELLED");
   });
 
+  it("skips the body when cancellation arrives during the ledger claim", async () => {
+    const ledger = new InMemoryStepLedger();
+    const abort = new AbortController();
+    const api = createStepApi({
+      stageRecordId: "stage",
+      stepLedger: ledger,
+      clock: new FakeClock(),
+      abortSignal: abort.signal,
+    });
+    let starts = 0;
+    const pending = api.run("work", async () => ++starts, { retries: 2 });
+    abort.abort(new StageAbortedError("cancelled", "run-1"));
+
+    await expect(pending).rejects.toMatchObject({ reason: "cancelled" });
+    expect(starts).toBe(0);
+    expect(await ledger.get("stage", "work")).toMatchObject({
+      status: "failed",
+      attempt: 1,
+      leaseExpiresAt: null,
+    });
+  });
+
   it("does not record a completed outcome for a body that finished after a cancel", async () => {
     const clock = new FakeClock();
     const ledger = new InMemoryStepLedger({ now: clock.now.bind(clock) });
