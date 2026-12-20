@@ -474,6 +474,7 @@ export class InMemoryJobQueue implements JobQueue {
   ): Promise<JobAckOutcome> {
     const job = this.jobs.get(jobId);
     if (!job) {
+      if (fence) return "superseded";
       throw new Error(`Job not found: ${jobId}`);
     }
 
