@@ -33,6 +33,7 @@ export function normalizeAnnotateArgs(
   args: unknown[],
 ): Array<{ key: string; value: unknown; opts: AnnotateOpts | undefined }> {
   const first = args[0];
+  if (first === null || first === undefined) return [];
 
   if (typeof first === "string") {
     return [
@@ -41,7 +42,6 @@ export function normalizeAnnotateArgs(
   }
 
   if (
-    first !== null &&
     typeof first === "object" &&
     "key" in first &&
     typeof (first as { key: unknown }).key === "string" &&
@@ -65,7 +65,7 @@ export function normalizeAnnotateArgs(
     idempotencyKey?: AnnotateOpts["idempotencyKey"];
     emitEvent?: AnnotateOpts["emitEvent"];
   };
-  const attributes = batch?.attributes ?? {};
+  const attributes = batch.attributes ?? {};
   const opts: AnnotateOpts = {
     actor: batch.actor,
     payload: batch.payload,
