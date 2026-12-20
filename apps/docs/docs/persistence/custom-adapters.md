@@ -148,11 +148,13 @@ is not failing it. `defer` is optional; without it the host falls back to
 
 #### Fenced acknowledgements
 
+A deferred job can be reclaimed with the same attempt number. Advance `startedAt` by at least one millisecond from the previous claim when necessary to keep the fence unique. Return the timestamp stored by the claim.
+
 `dequeue()` returns a `startedAt` alongside `attempt`: together they are the
 *attempt stamp* of that claim. A worker that stalls long enough for
 `releaseStaleJobs` to rescue its job — and for a second worker to claim it —
 must not be able to mark the newer attempt COMPLETED or FAILED when it
-finally wakes up. `complete`, `fail` and `suspend` therefore accept an
+finally wakes up. `complete`, `fail`, `suspend` and `defer` therefore accept an
 optional `JobAckFence` (`{ startedAt, attempt }`, taken straight from the
 `DequeueResult`) and must condition the write on the job still being the
 `RUNNING` attempt that fence describes:

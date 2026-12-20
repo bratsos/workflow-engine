@@ -732,12 +732,9 @@ export interface JobAckFence {
   /** `DequeueResult.startedAt` from the claim being acknowledged. */
   startedAt: Date;
   /**
-   * `DequeueResult.attempt` from the same claim. The stamp alone is the
-   * Oban predicate, but our timestamps are `timestamp(3)` — two claims
-   * landing in the same millisecond would share a stamp. `attempt`
-   * strictly increases on every claim, so the pair identifies exactly one
-   * attempt at any resolution. It costs one more term in the same WHERE
-   * clause and still no extra column.
+   * `DequeueResult.attempt` from the same claim. A defer refunds the
+   * attempt, so the next claim must advance `startedAt` even within the
+   * same millisecond. The pair must identify exactly one claim.
    */
   attempt: number;
 }

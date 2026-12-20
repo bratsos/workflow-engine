@@ -3008,6 +3008,17 @@ export function jobQueueConformanceSuite(
         expect((await queue.dequeue())?.jobId).toBe(ids[1]);
       });
 
+      it("rejects the old fence after immediately reclaiming a deferred job", async () => {
+        if (!queue.defer) return;
+        await queue.enqueueParallel([createJobInput({ stageId: "reclaimed" })]);
+        const first = (await queue.dequeue())!;
+        await queue.defer(first.jobId, new Date(0), "shutdown", first);
+        const second = (await queue.dequeue())!;
+        expect(second.attempt).toBe(first.attempt);
+        expect(await queue.complete(first.jobId, first)).toBe("superseded");
+        expect(await queue.complete(second.jobId, second)).toBe("acknowledged");
+      });
+
       it("defers a claimed job without spending its attempt", async () => {
         if (!queue.defer) return;
         await queue.enqueueParallel([

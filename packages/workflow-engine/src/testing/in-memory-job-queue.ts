@@ -345,12 +345,18 @@ export class InMemoryJobQueue implements JobQueue {
     // Lock the job and increment attempt (matches Prisma dequeue semantics)
     const leaseMs = job.leaseTimeoutMs ?? options?.leaseTimeoutMs;
     const newAttempt = job.attempt + 1;
+    // Defer gives the attempt back. Keep the fence unique even if the
+    // clock has not advanced since the preceding claim.
+    const startedAt =
+      job.startedAt && job.startedAt >= now
+        ? new Date(job.startedAt.getTime() + 1)
+        : now;
     const updated: JobRecord = {
       ...job,
       status: "RUNNING",
       workerId: this.workerId,
       lockedAt: now,
-      startedAt: now,
+      startedAt,
       updatedAt: now,
       attempt: newAttempt,
       leaseExpiresAt:
@@ -383,7 +389,7 @@ export class InMemoryJobQueue implements JobQueue {
               : {}),
           }
         : {}),
-      startedAt: now,
+      startedAt,
     };
   }
 
