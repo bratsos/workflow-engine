@@ -170,7 +170,12 @@ export class Broker {
     if (this.now() > task.deadline) {
       throw new Error("activity deadline exceeded");
     }
-    await this.store.update(task.taskId, { status: "REPORTED", report: req });
+    const accepted = await this.store.compareAndSet(
+      task.taskId,
+      { status: "ASSIGNED" },
+      { status: "REPORTED", report: req },
+    );
+    if (!accepted) throw new Error(`task ${task.taskId} is no longer ASSIGNED`);
   }
 
   /**

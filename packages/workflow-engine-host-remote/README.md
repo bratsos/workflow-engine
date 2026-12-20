@@ -239,6 +239,10 @@ export default {
 | `InMemoryBrokerStore` | In-memory task table for the broker |
 | `InMemoryObjectStore` | In-memory presigner + BlobStore for dev/tests |
 
+## Custom broker stores
+
+Implement `BrokerStore.compareAndSet(taskId, expected, patch)` as one atomic write. Apply the patch only if every supplied field in `expected` matches the current task. Return `true` when the write succeeds and `false` for a missing task or a mismatch. In a database, use one conditional update and check the affected row count. Separate reads and writes allow two reports to complete the same task.
+
 ## Supported / Limitations
 
 ### Supported

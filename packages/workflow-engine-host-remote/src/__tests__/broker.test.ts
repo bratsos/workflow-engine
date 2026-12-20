@@ -39,6 +39,25 @@ const submitReq = {
   maxWaitTime: 10_000,
 };
 
+async function assignedTask() {
+  const fixture = build();
+  const { broker } = fixture;
+  const { taskId } = await broker.submit(submitReq);
+  const lease = (workerId: string) =>
+    broker.lease({ workerId, stageIds: ["download"], stageCodeVersion: "v1" });
+  const { leaseToken } = (await lease("first"))!;
+  const report = (output: string) =>
+    broker.report({
+      taskId,
+      leaseToken,
+      outcome: { kind: "completed", output },
+      logs: [],
+      annotations: [],
+      progress: [],
+    });
+  return { ...fixture, taskId, leaseToken, lease, report };
+}
+
 describe("Broker", () => {
   it("submit → lease hands out a task with a fencing token and a scoped grant", async () => {
     const { broker } = build();
@@ -166,6 +185,17 @@ describe("Broker", () => {
     };
     await broker.report(reportReq); // first report succeeds
     await expect(broker.report(reportReq)).rejects.toThrow(/ASSIGNED/i); // second report with same token rejected
+  });
+
+  it("accepts exactly one concurrent report for a lease", async () => {
+    const { broker, taskId, report } = await assignedTask();
+    const results = await Promise.allSettled([report("left"), report("right")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const winner = results[0].status === "fulfilled" ? "left" : "right";
+    expect(await broker.poll(taskId)).toMatchObject({
+      state: "reported",
+      outcome: { output: winner },
+    });
   });
 
   it("presigns only within the task prefix", async () => {
