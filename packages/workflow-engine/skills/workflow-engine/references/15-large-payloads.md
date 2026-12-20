@@ -142,9 +142,9 @@ export interface SpillingJobTransportOptions extends PayloadSpillOptions {
 
 The decorator intercepts specific transport methods:
 - **Packs on**: `enqueueParallel(jobs)`. For each job whose `payload` is defined, it packs the payload under `workflow-v2/spill/jobs/${encodeURIComponent(job.workflowRunId)}/${encodeURIComponent(job.stageId)}.json`.
-- **Unpacks on**: `dequeue()` and `getJobsByWorkflowRun(workflowRunId)`. Each returned job record has its `payload` resolved through `spill.unpack` before being handed to the host.
+- **Unpacks on**: `dequeue()` and `getJobsByWorkflowRun(workflowRunId)`. The wrapper resolves spilled payloads unless `getJobsByWorkflowRun` receives `{ includePayload: false }`, as it does when cancellation collects job IDs.
 - **Deletes on**: `deleteByRunAndStages(workflowRunId, stageIds)`. Calls the underlying transport method and removes spilled blobs under `jobSpillKey(workflowRunId, stageId)` for each designated stage.
-- **Passes through**: `complete`, `suspend`, and `fail` forward all arguments including `fence` intact (preserving optimistic concurrency fencing); `releaseStaleJobs`, `cancelByRun`, and `touchJob` delegate directly. Optional methods `expireRunawayJobs`, `expireExplicitDeadlines`, `adoptWorkerId` and `defer` are forwarded only when present on the wrapped transport, so the wrapper never claims a capability the inner transport lacks — and, like any decorator around a transport, it must forward `fence` explicitly, because a delegation that drops the optional parameter still typechecks and silently turns every fenced acknowledgement back into an unconditional write.
+- **Forwarding arguments.** Forward the acknowledgement fence on `complete`, `suspend`, `fail`, `defer` and `touchJob`. Preserve the optional `jobIds` filter on `cancelByRun` so cancellation cannot affect a replacement job. Delegate `releaseStaleJobs` directly. Expose `expireRunawayJobs`, `expireExplicitDeadlines`, `adoptWorkerId` and `defer` only when the wrapped transport supports them.
 
 ### Spilling and per-group fairness
 

@@ -930,6 +930,8 @@ STAGES.SUMMARIZE       // "summarize"
 const STAGES = defineStageIds(["extract-text", "summarize"] as const);
 ```
 
+Both helpers uppercase each ID and replace hyphens with underscores. Distinct IDs such as `extract-text` and `extract_text` both produce `EXTRACT_TEXT`. The helpers throw an error naming both IDs and the shared key. Choose IDs that produce distinct keys.
+
 ### Durable Steps
 
 `ctx.step.*` records side effects and waits in the step ledger, keyed by step id. A stage that suspends is resumed by replaying `execute()` from the top with completed steps answered from the ledger, so a body must be deterministic around its steps. Never catch a `ctx.step.*` error without rethrowing (`isStepControlFlowError` tells a suspension apart); a body that swallows one still suspends.
@@ -1339,7 +1341,7 @@ Transaction behavior:
 - `stage.pollSuspended` claims each stage (a version-guarded `nextPollAt` lease) before replaying it, so two orchestrators never replay the same stage; the replay runs outside any transaction and the outcome commits in a short per-stage transaction.
 
 Cancellation semantics:
-- `run.cancel` is **authoritative**: it marks the run as `CANCELLED` and cascades to all non-terminal stages (setting them to `CANCELLED` and clearing `nextPollAt`) in its transaction, then, after that commits, cancels all queued/suspended jobs via `jobTransport.cancelByRun()` and the run's provider batches (see [Batch AI Calls](#batch-ai-calls-ctxstepaimap)). A worker that dequeues one of the run's jobs in between discards it as an orphan, so that job ends `FAILED`, not `CANCELLED`.
+- `run.cancel` is **authoritative**: it marks the run as `CANCELLED` and cascades to all non-terminal stages (setting them to `CANCELLED` and clearing `nextPollAt`) in its transaction, then, after that commits, cancels the pending and suspended jobs of that generation via `jobTransport.cancelByRun(workflowRunId, jobIds)` and the run's provider batches (see [Batch AI Calls](#batch-ai-calls-ctxstepaimap)). A worker that dequeues one of the run's jobs in between discards it as an orphan, so that job ends `FAILED`, not `CANCELLED`.
 - The running body sees it: the host's job heartbeat (`job.heartbeat`) aborts `ctx.abortSignal` with a `StageAbortedError` (`reason: "cancelled"`, or `"lease-lost"` when another worker took the job). `waitFor` checks the signal before it polls; a `run` body that finishes after a cancel is recorded as failed with the cancellation as its error.
 - `stage.pollSuspended` skips stages whose run has been cancelled.
 - `job.execute` re-checks run status after stage execution. If the run was cancelled during execution, the result is discarded and `ghost: true` is returned with `ghostReason: "orphan"`; `"race"` (the run was still `PENDING`) and `"version"` (this build does not serve the run) are re-delivered by the hosts rather than dropped.

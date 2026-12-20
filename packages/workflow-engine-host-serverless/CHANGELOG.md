@@ -1,5 +1,20 @@
 # @bratsos/workflow-engine-host-serverless
 
+## 0.4.0-alpha.10
+
+### Patch Changes
+
+- Updated dependencies [1bba559]
+- Updated dependencies [a7d4875]
+- Updated dependencies [cab0763]
+- Updated dependencies [3011c41]
+- Updated dependencies [6a2c51e]
+- Updated dependencies [0cdbcce]
+- Updated dependencies [38e0a96]
+  - @bratsos/workflow-engine@1.0.0-alpha.23
+
+Tested on: Node 22, 24; Bun 1.4.2; Prisma 6 6.19.3, 7 7.10.1, 8 8.0.0-rc.29 (@prisma/orm-postgres 8.0.0-rc.21).
+
 ## 0.4.0-alpha.9
 
 ### Minor Changes

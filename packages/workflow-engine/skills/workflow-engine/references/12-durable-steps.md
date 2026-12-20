@@ -301,17 +301,15 @@ persistence while a body runs, so it is where the body learns to stop; the
 latency is one heartbeat interval. `abortSignal.reason` is a
 `StageAbortedError` whose `reason` is:
 
-- `"cancelled"` — the run is `CANCELLED`. No `run` body starts once the
-  signal reports it: `ctx.step.run`, and every step built on it
-  (`ctx.step.ai.*`), throws the `StageAbortedError` before the body and
-  writes **no** row, so a redrive does not count the step as an attempt (a
-  step that already completed still answers from the ledger). A `run` body
-  that was already running and finishes after this is **not** recorded as
-  completed: the step row is written `failed`
-  with the cancellation as its error, no retry is spent (no replay is
-  coming), and the cancellation is thrown. `waitFor` checks the signal
-  before it calls `poll` and throws without polling; the wait row stays
-  `pending`.
+- `"cancelled"` — the run is `CANCELLED`. A completed step still returns its
+  stored result. If cancellation is visible before the claim, `ctx.step.run`
+  throws `StageAbortedError` without creating a row. If cancellation arrives
+  while the kernel claims or reclaims the row, it checks the signal again
+  before calling the body. It skips the body and marks the attempt it owns as
+  `failed`. A body that was already running and returns after cancellation
+  also leaves a failed attempt. Neither case schedules a retry. This applies
+  to steps built on `ctx.step.run`, including `ctx.step.ai.*`. `waitFor`
+  checks the signal before polling and leaves the wait pending.
 - `"lease-lost"` — the job lease was released (a stale-lease reap, the
   absolute cap) or re-claimed by another worker. Another worker may already
   be executing the same stage, and this job's outcome will be discarded as

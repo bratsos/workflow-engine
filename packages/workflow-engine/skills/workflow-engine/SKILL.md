@@ -125,8 +125,8 @@ await kernel.dispatch({
 | `registerEmbeddingProvider` | Function | `@bratsos/workflow-engine` | Register custom embedding providers (Voyage, Cohere, etc.) |
 | `registerEvaluationProvider` | Function | `@bratsos/workflow-engine` | Register a custom evaluation (decision) model provider |
 | `registerTranscriptionProvider` | Function | `@bratsos/workflow-engine` | Register a custom transcription (speech-to-text) provider |
-| `createStageIds` | Function | `@bratsos/workflow-engine` | Create stage ID constants from a workflow |
-| `defineStageIds` | Function | `@bratsos/workflow-engine` | Define stage ID constants from a tuple |
+| `createStageIds` | Function | `@bratsos/workflow-engine` | Create stage ID constants from a workflow. Distinct IDs must produce distinct keys. |
+| `defineStageIds` | Function | `@bratsos/workflow-engine` | Define stage ID constants from a tuple. Both helpers reject collisions such as `a-b` and `a_b`. |
 | `isValidStageId` | Function | `@bratsos/workflow-engine` | Runtime stage ID validation |
 | `assertValidStageId` | Function | `@bratsos/workflow-engine` | Assert stage ID validity (throws) |
 | `definePlugin` | Function | `@bratsos/workflow-engine/kernel` | Define kernel plugins |
@@ -613,6 +613,8 @@ await kernel.dispatch({ type: "run.transition", workflowRunId: job.workflowRunId
 
 A custom host passes the job's `attempt` and `maxAttempts` to `job.execute`, as above (or calls `executeJobWithHeartbeat`, which does). With `attempt` the kernel knows the dispatch is a delivered job: a retryable failure with attempts left is a pending retry, and a redelivery that finds its stage already `FAILED` ends with the stored error without running a step. A dispatch without `attempt` is treated as an explicit rerun of a `FAILED` stage: it resets the stage's ledger and starts it again.
 
+For [custom queues and persistence](references/05-persistence-setup.md), preserve the job ID filter on cancellation, advance the claim timestamp after deferral and honor `canReplay` on stored results. [Custom remote broker stores](references/11-remote-activity-workers.md#custom-broker-stores) need atomic `compareAndSet` writes.
+
 Implementing a custom `WorkflowPersistence`/`JobQueue`/`AICallLogger`/`StepLedger` adapter? Validate it with the exported conformance suites (v0.11+) instead of hand-rolling parity tests — see [07-testing-patterns.md](references/07-testing-patterns.md#conformance-suites-for-custom-adapters-v011).
 
 ## Reference Files
@@ -641,7 +643,7 @@ Implementing a custom `WorkflowPersistence`/`JobQueue`/`AICallLogger`/`StepLedge
 3. **Environment-Agnostic**: The kernel runs independently of host timers and process signals
 4. **Context Access**: Use `ctx.require()` and `ctx.optional()` for type-safe stage output access
 5. **Transactional Outbox**: Events are delivered at least once while retries remain. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate using the outbox `eventId` supplied to the sink or plugin. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Order is decided at claim time. A replayed dead letter is delivered after later events of its run already claimed or published before replay. After replay, later unclaimed events wait behind it. Failures exhaust the retry budget and move the event to the DLQ; `plugin.replayDLQ` makes it eligible again. The engine’s progress never depends on the sink. After age-based `run.purge`, a flush skips a live claim until it completes or expires, skips published rows, and skips dead letters until replay. Targeted purge deletes all outbox rows of erased runs. `engine.prune` deletes old published rows of terminal runs. Events commit with their state change; see 03-runtime-setup.md for claim expiry and ordering.
-6. **Idempotency**: `run.create`, `job.execute`, `run.redrive` and `run.rerunFrom` replay cached results by key; concurrent same-key dispatch throws `IdempotencyInProgressError`; a key stuck `in_progress` past `KernelConfig.idempotencyStaleInProgressMs` (default 10 min, v0.11+) can be reclaimed
+6. **Idempotency**: `run.create`, `job.execute`, `run.redrive` and `run.rerunFrom` replay cached results by key. A version refusal releases the key for the matching host. A concurrent same-key dispatch throws `IdempotencyInProgressError`. A key stuck `in_progress` past `KernelConfig.idempotencyStaleInProgressMs` (default 10 min, v0.11+) can be reclaimed
 7. **Authoritative Cancellation**: `run.cancel` cascades to stages + jobs and aborts `ctx.abortSignal` in the executing body (via the host's `job.heartbeat`). Ghost jobs (running against non-RUNNING runs) are reported with `ghost: true` and a `ghostReason`: `"orphan"` is discarded, `"race"` and `"version"` are re-delivered
 8. **Self-Healing**: Stage creation is idempotent (upsert), orchestration steps are isolated, stuck runs are automatically reaped
 9. **Cost Tracking**: All AI calls automatically track tokens and costs

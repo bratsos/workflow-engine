@@ -1,5 +1,19 @@
 # @bratsos/workflow-engine
 
+## 1.0.0-alpha.23
+
+### Patch Changes
+
+- 1bba559: A durable step checks for cancellation again after claiming or reclaiming its ledger row. If the run was cancelled while it waited, the step records the failed attempt and skips the callback.
+- a7d4875: A delayed cancellation can no longer cancel jobs enqueued by a redrive. Custom job transports must apply the optional `jobIds` filter in the `cancelByRun` write and assign fresh IDs to replacement jobs.
+- cab0763: Deferring and reclaiming a job in the same millisecond now gives the worker a fresh acknowledgement fence. Custom queues that refund attempts must advance `startedAt` on each reclaim, even when the clock has not advanced.
+- 3011c41: A worker serving the pinned definition can now execute a deferred job on the same attempt. The kernel releases the idempotency key on version mismatch. The built-in persistence adapters also replace refusals cached by older builds. Custom adapters should honor `options.canReplay` in `acquireIdempotencyKey` to recover these records.
+- 6a2c51e: `InMemoryJobQueue.defer` returns `"superseded"` when a worker presents a fence for a deleted job. An unfenced call for a missing job still throws.
+- 0cdbcce: Missing, null or undefined annotation arguments now produce an empty batch. Valid single and batch annotations keep their existing behavior.
+- 38e0a96: `defineStageIds` and `createStageIds` now reject distinct IDs that produce the same constant. For example, `a_b` and `a-b` both produce `A_B`. The error identifies both IDs so you can rename one.
+
+Tested on: Node 22, 24; Bun 1.4.2; Prisma 6 6.19.3, 7 7.10.1, 8 8.0.0-rc.29 (@prisma/orm-postgres 8.0.0-rc.21).
+
 ## 1.0.0-alpha.22
 
 ### Minor Changes

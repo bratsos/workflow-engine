@@ -155,7 +155,12 @@ interface PersistenceCore {
   acquireIdempotencyKey(
     key: string,
     commandType: string,
-    options?: { now?: Date; staleInProgressAfterMs?: number; workflowRunId?: string },
+    options?: {
+      now?: Date;
+      staleInProgressAfterMs?: number;
+      workflowRunId?: string;
+      canReplay?: (result: unknown) => boolean;
+    },
   ): Promise<
     | { status: "acquired" }
     | { status: "replay"; result: unknown }
@@ -167,6 +172,8 @@ interface PersistenceCore {
   releaseIdempotencyKey(key: string, commandType: string, acquiredAt?: Date): Promise<void>;
 }
 ```
+
+A version mismatch belongs to the worker that declined the job. The kernel releases its idempotency key because a host serving the pinned version can receive the same attempt. To recover a refusal cached by an older host, check `options.canReplay?.(result)` on a completed record. If it returns `false`, atomically replace the exact record you read with an in-progress acquisition. Only the winner returns `"acquired"`. Preserve normal replay when the predicate is absent or returns `true`.
 
 ### WorkflowPersistence (full contract)
 
@@ -214,9 +221,9 @@ interface JobQueue {
   releaseStaleJobs(staleThresholdMs?: number): Promise<number>;
   expireRunawayJobs?(absoluteTimeoutMs: number): Promise<number>;
   expireExplicitDeadlines?(): Promise<number>;
-  cancelByRun(workflowRunId: string): Promise<number>;
-  getJobsByWorkflowRun(workflowRunId: string): Promise<JobRecord[]>;
-  touchJob(jobId: string): Promise<void>;
+  cancelByRun(workflowRunId: string, jobIds?: readonly string[]): Promise<number>;
+  getJobsByWorkflowRun(workflowRunId: string, options?: { includePayload?: boolean }): Promise<JobRecord[]>;
+  touchJob(jobId: string, leaseMs?: number, fence?: JobAckFence): Promise<void>;
   /** Optional: jobs per active status and the oldest PENDING `createdAt`, for `engine.stats` (active rows only, status-led index). Without it `jobs` is `{ available: false }`. */
   getJobStats?(): Promise<JobQueueStats>;
   /** Optional: take the host's workerId unless one was configured; return the id actually stamped. */
@@ -232,9 +239,11 @@ backoff, keeping its attempt count): the kernel has already recorded the stage
 as `PENDING` on that promise. A **decorator** around a transport must forward
 the optional `fence` explicitly -- a delegation that drops the trailing
 parameter still typechecks, and silently turns every fenced acknowledgement
-back into an unconditional write. A fenced `complete`/`fail`/`suspend` naming a
+back into an unconditional write. A fenced `complete`/`fail`/`suspend`/`defer` naming a
 job row that no longer exists must return `"superseded"` rather than throw;
 unfenced, it stays an error.
+
+Forward `jobIds` through every `cancelByRun` wrapper. Limit the write to pending or suspended jobs in the run whose IDs appear in the list. An empty list matches nothing. Only an omitted list targets the whole run. Assign fresh IDs to replacements so a delayed cancellation cannot affect a redrive.
 
 ### One job row per stage per run
 
@@ -259,9 +268,11 @@ same checks the built-in adapters do.
 
 ### Fenced acknowledgements
 
+A defer refunds the attempt. Even if the clock stands still, advance `startedAt` at least one millisecond beyond the previous claim and return the stored value. A late acknowledgement from the previous worker must return `"superseded"`.
+
 `dequeue()` hands back `startedAt` next to `attempt`. The pair is that claim's
 *attempt stamp*, and passing it back as a `JobAckFence` (`{ startedAt, attempt }`)
-on `complete`, `fail` or `suspend` conditions the write on the job still being
+on `complete`, `fail`, `suspend` or `defer` conditions the write on the job still being
 the `RUNNING` attempt it describes:
 
 ```sql
@@ -275,11 +286,9 @@ waking, marks the *new* attempt COMPLETED and discards the work that attempt is
 actually doing. With it, the stale write matches nothing, changes nothing and
 comes back as `"superseded"`, which the built-in hosts log (and, on the
 completed path, use to skip the `run.transition` the newer attempt owns). An
-unfenced call keeps the older unconditional behaviour and always returns
-`"acknowledged"`, so a transport that cannot carry the stamp still works.
+unfenced call for a missing job still throws.
 
-`touchJob` is deliberately unfenced: a stale heartbeat only refreshes whichever
-attempt currently owns the row, which costs the newer attempt nothing.
+When `touchJob` receives a fence, refresh only the running claim with that `startedAt` and `attempt`. A late heartbeat must leave a replacement lease unchanged.
 
 `jobQueueConformanceSuite` covers both the fenced and unfenced paths.
 

@@ -1,5 +1,29 @@
 # @bratsos/workflow-engine-host-remote
 
+## 0.3.0-alpha.10
+
+### Minor Changes
+
+- 691e514: Only one concurrent report can complete a remote task. Custom `BrokerStore` implementations must implement `compareAndSet(taskId, expected, patch)` as one atomic conditional write. The supplied in-memory store implements it.
+
+### Patch Changes
+
+- bdbde3a: A heartbeat that wins a race with stale lease cleanup keeps its lease. If cleanup wins, the worker receives a cancellation response. Custom stores must compare `leasedAt` whenever it is present in the expected fields.
+- 2525721: When a worker reports while a poll is in flight, the poll preserves the accepted result and returns it to the caller.
+- b36517d: A delayed poll that saw a stale lease now leaves any replacement assignment in place.
+- d10f657: A report from a worker whose lease was released or replaced while the report was in flight can no longer overwrite the current task. Custom stores must check the expected lease token in the conditional write.
+- 835b6c0: Concurrent submissions with the same task ID now return the original deadline. The broker preserves any work already assigned or reported under that ID.
+- Updated dependencies [1bba559]
+- Updated dependencies [a7d4875]
+- Updated dependencies [cab0763]
+- Updated dependencies [3011c41]
+- Updated dependencies [6a2c51e]
+- Updated dependencies [0cdbcce]
+- Updated dependencies [38e0a96]
+  - @bratsos/workflow-engine@1.0.0-alpha.23
+
+Tested on: Node 22, 24; Bun 1.4.2; Prisma 6 6.19.3, 7 7.10.1, 8 8.0.0-rc.29 (@prisma/orm-postgres 8.0.0-rc.21).
+
 ## 0.2.3-alpha.9
 
 ### Patch Changes

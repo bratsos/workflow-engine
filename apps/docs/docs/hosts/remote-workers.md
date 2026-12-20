@@ -132,6 +132,16 @@ const server = createBrokerHttpServer({
 server.listen(3000);
 ```
 
+### Custom broker stores
+
+Starting with `@bratsos/workflow-engine-host-remote@0.3.0-alpha.10`, a custom `BrokerStore` must implement `compareAndSet(taskId, expected, patch)`. The built-in `InMemoryBrokerStore` already supports it.
+
+- Compare `status` and `leaseToken` plus `leasedAt` when supplied. An explicit `null` must match a stored `null`.
+- Check and apply the patch in one atomic write. Return `true` only if the write succeeded. Return `false` for a missing task or a mismatch. For SQL, use a conditional `UPDATE` and check the affected row count.
+- Enforce unique task IDs in `create`. Reject duplicate inserts without changing the task. Concurrent submissions receive the original deadline.
+
+These checks allow one report per assignment. A stale poll cannot undo a report, clear a replacement lease or release a lease refreshed since the poll read it.
+
 ---
 
 ## Hosting on Other Platforms
@@ -178,8 +188,7 @@ The `ActivityExecutor` route (not the proxy stage) has these limits:
 * **Reports and run retention.** This route's workers write reports under `remote-activity/<runId>/`, which `run.purge` does not remove; reports can hold outputs, logs and annotations, so delete them with your own retention job, for example by listing `remote-activity/<runId>/` for each id `run.purge` returns. The proxy stage's reports go under its `artifactPrefix`, `workflow-v2/<workflowType>/<runId>/<stageId>/remote/`, inside the run's folder: when workers write to the same blob store the engine uses, `run.purge` deletes them with the run; when they write to separate storage, nothing deletes them, and the same retention job must cover that prefix there.
 
 ### Fencing & Cancellation (v0.11+)
-When a workflow is cancelled on the orchestrator, active jobs are marked as cancelled. During the worker's heartbeat poll, the broker detects the cancellation and sends a cancel signal to the worker.
-* The worker ignores the output presigning and skips reporting to object storage, avoiding errors from executing reports on expired/fenced leases.
+A heartbeat renews only the worker's current assignment. If a stale poll releases the lease first, the heartbeat returns `{ ok: false, cancel: true }`. The worker lets the activity finish and skips the pending presign and report operations. The broker also rejects reports that arrive after reassignment. The orchestrator's `ctx.abortSignal` does not propagate to the remote activity.
 
 ### Version-Lock Safety
 Bumping `stageCodeVersion` acts as a deploy barrier. If a task was suspended using version `v1` but a worker attempts to fetch it with version `v2`, the broker rejects the lease, preventing code mismatch errors.
@@ -193,4 +202,4 @@ The field is optional on the wire. A report without it (a worker from an earlier
 The activity worker builds the stage context by hand, so a stage that runs remotely gets the full `StageContext` contract with these limits:
 * **`ctx.step`** is present but has no ledger: every `ctx.step.*` call throws `StepLedgerNotConfiguredError`. [Durable steps](../core-concepts/durable-steps.md) run on the orchestrator's stages, not on remote workers.
 * **`ctx.ai`** and **`ctx.aiLogger`** throw `AIServicesNotConfiguredError` until the remote host wires services; create an `AIHelper` directly in the stage if it needs one.
-* **`ctx.abortSignal`** never fires — the kernel's heartbeat-driven abort does not cross the worker boundary. Cancellation reaches the worker through the broker's lease fencing described above.
+* **`ctx.abortSignal`** never fires — the kernel's heartbeat-driven abort does not cross the worker boundary. A worker learns of lease loss through the broker heartbeat described above.
