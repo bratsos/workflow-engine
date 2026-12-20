@@ -139,7 +139,9 @@ For a run that was already `RUNNING` when the deploy landed, the same rule
 applies at execution time. `job.execute` returns
 `{ ghost: true, ghostReason: "version" }` rather than running the wrong
 shape — the job is re-delivered for a host that can serve it, and the run is
-**not** failed. `run.transition` and `stage.pollSuspended` leave such a run
+**not** failed. When `defer` refunds the attempt, a matching worker can reuse the same job ID and attempt. The kernel releases the idempotency key on refusal. [Custom adapters](../persistence/custom-adapters.md) can use `canReplay` to recover refusals cached by older builds.
+
+`run.transition` and `stage.pollSuspended` leave such a run
 untouched for the same reason, and so does `run.reapStuck`: a run nobody on
 this build touches is not updated, so it crosses the stuck threshold looking
 exactly like a wedged run, and reaping it would fail a run that is perfectly

@@ -113,8 +113,8 @@ class MyCustomJobQueue implements JobQueue {
   async expireRunawayJobs(absoluteTimeoutMs: number): Promise<number> { ... } // optional, absolute lease tier
   async expireExplicitDeadlines(): Promise<number> { ... } // optional, used with a zero host fallback
   async cancelByRun(workflowRunId: string, jobIds?: readonly string[]): Promise<number> { ... }
-  async getJobsByWorkflowRun(workflowRunId: string): Promise<JobRecord[]> { ... }
-  async touchJob(jobId: string): Promise<void> { ... } // Heartbeat lock
+  async getJobsByWorkflowRun(workflowRunId: string, options?: { includePayload?: boolean }): Promise<JobRecord[]> { ... }
+  async touchJob(jobId: string, leaseMs?: number, fence?: JobAckFence): Promise<void> { ... } // Heartbeat lock
   async getJobStats(): Promise<JobQueueStats> { ... } // optional, see "Active-work stats"
   adoptWorkerId(workerId: string): string { ... } // optional: take the host's workerId on start()
   async verifyStorage(): Promise<void> { ... } // optional: reject if the storage may not be used; a host's start() calls it
@@ -166,15 +166,9 @@ UPDATE jobs SET ... WHERE id = $1 AND status = 'RUNNING'
                       AND "startedAt" = $2 AND attempt = $3
 ```
 
-When nothing matches, write nothing and return `"superseded"`; a superseded
-acknowledgement is a real outcome the host logs, not an error to swallow and
-not a success to report. Called without a fence the methods keep their older
-unconditional behaviour and always return `"acknowledged"`, so a transport
-that cannot carry the stamp (a JSON push bridge, say) still works.
+When a fenced write matches nothing, return `"superseded"`. This includes `defer` after the job was deleted. An unfenced call for a missing job still throws.
 
-`touchJob` is deliberately *not* fenced: a stale heartbeat only refreshes the
-lease of whichever attempt currently owns the row, which costs the newer
-attempt nothing.
+When `touchJob` receives a fence, refresh only the running claim with that `startedAt` and `attempt`. A late heartbeat must leave a replacement lease unchanged.
 
 #### Per-group fairness
 

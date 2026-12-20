@@ -126,6 +126,16 @@ Workers PUT blobs directly to S3/R2 via the presigned URL — the broker server 
 - **Output-key boundary**: worker-supplied artifact keys are prefix-validated (confused-deputy prevention).
 - **Retry verdict**: a stage that throws a value carrying the `NonRetryableError` brand on a worker reports its message (as before) plus `retryable: false`; through the `ActivityExecutor` port, `createRemoteExecutor` passes it to `job.execute`, so the job is not retried. Every other error is retried with the same text as before. The field is optional on the wire: a worker from an earlier release omits it and a broker from an earlier release drops it. A `defineRemoteStage` proxy fails the run on any failed outcome, retryable or not, as `remote activity failed` when the message is empty.
 
+### Custom broker stores
+
+Starting with `@bratsos/workflow-engine-host-remote@0.3.0-alpha.10`, a custom `BrokerStore` must implement `compareAndSet(taskId, expected, patch)`. The built-in `InMemoryBrokerStore` already supports it.
+
+- Compare `status` and `leaseToken` plus `leasedAt` when supplied. An explicit `null` must match a stored `null`.
+- Check and apply the patch in one atomic write. Return `true` only if the write succeeded. Return `false` for a missing task or a mismatch. For SQL, use a conditional `UPDATE` and check the affected row count.
+- Enforce unique task IDs in `create`. Reject duplicate inserts without changing the task. Concurrent submissions receive the original deadline.
+
+These checks allow one report per assignment. A stale poll cannot undo a report, clear a replacement lease or release a lease refreshed since the poll read it.
+
 ## Key API
 
 | Export | Package | Purpose |
