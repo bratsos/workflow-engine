@@ -59,23 +59,18 @@ export class Broker {
     const taskId = req.taskId ?? this.generateId();
     const now = this.now();
 
-    // Idempotent (Revision 2): task already exists (ANY status) — return the
-    // existing record's deadline WITHOUT calling store.create. This prevents
-    // two concurrent "unknown" re-registers from clobbering an ASSIGNED or
-    // REPORTED task.
+    const response = (deadlineAt: number): SubmitResponse => ({
+      taskId,
+      pollConfig: {
+        pollInterval: req.pollInterval,
+        maxWaitTime: req.maxWaitTime,
+        nextPollAt: new Date(now + req.pollInterval),
+      },
+      deadlineAt,
+      stageCodeVersion: this.stageCodeVersion,
+    });
     const existing = await this.store.get(taskId);
-    if (existing) {
-      return {
-        taskId,
-        pollConfig: {
-          pollInterval: req.pollInterval,
-          maxWaitTime: req.maxWaitTime,
-          nextPollAt: new Date(now + req.pollInterval),
-        },
-        deadlineAt: existing.deadline,
-        stageCodeVersion: this.stageCodeVersion,
-      };
-    }
+    if (existing) return response(existing.deadline);
 
     // Absolute deadline (Revision 1): honour a caller-supplied deadlineAt so the
     // deadline is set ONCE at first submit and never reset on re-register.
@@ -98,38 +93,37 @@ export class Broker {
         ? "remote activity deadline exceeded"
         : null;
 
-    await this.store.create({
-      taskId,
-      workflowRunId: req.workflowRunId,
-      stageId: req.stageId,
-      stageName: req.stageName,
-      stageNumber: req.stageNumber,
-      status: createFailureError !== null ? "FAILED" : "PENDING",
-      leaseToken: null,
-      leasedAt: null,
-      attempt: 0,
-      deadline,
-      createdAt: now,
-      payload: {
-        input: req.input,
-        config: req.config,
-        resumeState: req.resumeState,
-        workflowContext: req.workflowContext,
-      },
-      report: null,
-      failureError: createFailureError,
-      artifactPrefix: req.artifactPrefix,
-    });
-    return {
-      taskId,
-      pollConfig: {
-        pollInterval: req.pollInterval,
-        maxWaitTime: req.maxWaitTime,
-        nextPollAt: new Date(now + req.pollInterval),
-      },
-      deadlineAt: deadline,
-      stageCodeVersion: this.stageCodeVersion,
-    };
+    try {
+      await this.store.create({
+        taskId,
+        workflowRunId: req.workflowRunId,
+        stageId: req.stageId,
+        stageName: req.stageName,
+        stageNumber: req.stageNumber,
+        status: createFailureError !== null ? "FAILED" : "PENDING",
+        leaseToken: null,
+        leasedAt: null,
+        attempt: 0,
+        deadline,
+        createdAt: now,
+        payload: {
+          input: req.input,
+          config: req.config,
+          resumeState: req.resumeState,
+          workflowContext: req.workflowContext,
+        },
+        report: null,
+        failureError: createFailureError,
+        artifactPrefix: req.artifactPrefix,
+      });
+    } catch (error) {
+      // Another submission can insert between get and create. Honor the
+      // winner's original deadline and leave its assignment or report intact.
+      const winner = await this.store.get(taskId);
+      if (!winner) throw error;
+      return response(winner.deadline);
+    }
+    return response(deadline);
   }
 
   async lease(req: LeaseRequest): Promise<ActivityTask | null> {

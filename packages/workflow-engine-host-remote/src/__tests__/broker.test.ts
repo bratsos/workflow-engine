@@ -294,6 +294,30 @@ describe("Broker", () => {
     });
   });
 
+  it("returns the winning deadline to concurrent submissions of one task", async () => {
+    const { broker, store } = build();
+    const taskId = "retry";
+    const responses = await Promise.all(
+      [1000, 2000].map((deadlineAt) =>
+        broker.submit({ ...submitReq, taskId, deadlineAt }),
+      ),
+    );
+    const saved = await store.get(taskId);
+    expect(responses.map((r) => r.deadlineAt)).toEqual([
+      saved!.deadline,
+      saved!.deadline,
+    ]);
+    expect(saved!.status).toBe("PENDING");
+  });
+
+  it("propagates creation failures when no other submission succeeded", async () => {
+    const { broker, store } = build();
+    vi.spyOn(store, "create").mockRejectedValueOnce(
+      new Error("store unavailable"),
+    );
+    await expect(broker.submit(submitReq)).rejects.toThrow("store unavailable");
+  });
+
   it("presigns only within the task prefix", async () => {
     const { broker } = build();
     const { taskId } = await broker.submit(submitReq);

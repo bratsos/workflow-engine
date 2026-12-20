@@ -245,6 +245,8 @@ Implement `BrokerStore.compareAndSet(taskId, expected, patch)` as one atomic wri
 
 The condition includes `status` and `leaseToken`. When it also includes `leasedAt`, compare the exact timestamp so a stale poll cannot release a refreshed lease. An explicit `null` must match a stored `null`.
 
+Enforce uniqueness of `taskId` in `create`. Reject a duplicate without changing the existing task. The broker reads back the original deadline for the caller.
+
 ## Supported / Limitations
 
 ### Supported

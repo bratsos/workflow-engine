@@ -37,6 +37,7 @@ export interface BrokerStore {
     expected: TaskCondition,
     patch: Partial<TaskRecord>,
   ): Promise<boolean>;
+  /** Insert once. Reject a duplicate task ID without replacing its record. */
   create(rec: TaskRecord): Promise<void>;
   get(taskId: string): Promise<TaskRecord | null>;
   update(taskId: string, patch: Partial<TaskRecord>): Promise<void>;
