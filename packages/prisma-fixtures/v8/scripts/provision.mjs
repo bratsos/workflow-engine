@@ -1,8 +1,5 @@
-// Provisions DATABASE_URL from the reference contract with Prisma 8 tooling
-// only: emit, plan a baseline from the empty database, give the mixed-order
-// indexes their sort direction, and migrate. The contract cannot express a sort
-// direction, so the baseline's createIndex calls are edited, as
-// workflow-engine/prisma/mixed-order-indexes.sql describes.
+// Provision from the reference contract using Prisma 8 tooling. Only the
+// pinned RC needs the descending indexes patched into the baseline.
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -25,20 +22,25 @@ rmSync(migrations, { recursive: true, force: true });
 prisma("contract", "emit");
 prisma("migration", "plan", "--from", "@empty", "--name", "baseline");
 
-const dir = join(migrations, "app", readdirSync(join(migrations, "app")).find((d) => d.endsWith("_baseline")));
-const file = join(dir, "migration.ts");
-const companion = readFileSync(
-  join(root, "../../workflow-engine/prisma/mixed-order-indexes.sql"),
-  "utf8",
-);
-let source = readFileSync(file, "utf8");
-const indexes = [...companion.matchAll(/^CREATE INDEX "([^"]+)" ON "[^"]+" \((.+)\);$/gm)];
-if (indexes.length === 0) throw new Error("no CREATE INDEX statements in mixed-order-indexes.sql");
-for (const [, name, elements] of indexes) {
-  const columns = new RegExp(`(index: '${name}',\\n\\s*)columns: \\[[^\\]]*\\],`);
-  if (!columns.test(source)) throw new Error(`baseline has no createIndex for ${name}`);
-  source = source.replace(columns, (_, head) => `${head}expression: sql\`${elements}\`,`);
+const contract = JSON.parse(readFileSync(join(root, ".generated/contract.json"), "utf8"));
+// The RC uses schemaVersion. Current contracts use formatVersion and
+// describe their own sort order, which db migrate verifies.
+if ("schemaVersion" in contract) {
+  const dir = join(migrations, "app", readdirSync(join(migrations, "app")).find((d) => d.endsWith("_baseline")));
+  const file = join(dir, "migration.ts");
+  const companion = readFileSync(
+    join(root, "../../workflow-engine/prisma/mixed-order-indexes.sql"),
+    "utf8",
+  );
+  let source = readFileSync(file, "utf8");
+  const indexes = [...companion.matchAll(/^CREATE INDEX "([^"]+)" ON "[^"]+" \((.+)\);$/gm)];
+  if (indexes.length === 0) throw new Error("no CREATE INDEX statements in mixed-order-indexes.sql");
+  for (const [, name, elements] of indexes) {
+    const columns = new RegExp(`(index: '${name}',\\n\\s*)columns: \\[[^\\]]*\\],`);
+    if (!columns.test(source)) throw new Error(`baseline has no createIndex for ${name}`);
+    source = source.replace(columns, (_, head) => `${head}expression: sql\`${elements}\`,`);
+  }
+  writeFileSync(file, source);
+  run(file); // re-emits ops.json and migration.json from the edited source
 }
-writeFileSync(file, source);
-run(file); // re-emits ops.json and migration.json from the edited source
 prisma("db", "migrate", "--db", process.env.DATABASE_URL);

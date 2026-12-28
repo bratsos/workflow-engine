@@ -3,15 +3,16 @@
  * prisma/schema.prisma (Prisma 6 and 7). The files are compared as text, with
  * no database: models, tables, columns (type, nullability, defaults, generated
  * values), enums where supported, index names and columns, and foreign keys.
- * SQLite stores statuses as text and timestamps as DateTime. The one thing a
- * contract cannot say is a sort direction, so the schema's `sort: Desc`
- * indexes are held against prisma/mixed-order-indexes.sql instead.
+ * SQLite stores statuses as text and timestamps as DateTime. Check descending
+ * indexes in the current contracts and in the pinned RC's companion SQL.
  */
 
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const read = (name: string) =>
@@ -183,6 +184,36 @@ describe("I want the Prisma 8 reference contracts to match schema.prisma", () =>
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    ["postgres", "postgres16"],
+    ["sqlite", "sqlite3_39"],
+  ])("renders %s capabilities and native index ordering", async (target, version) => {
+    const cli = fileURLToPath(
+      new URL("../../../prisma/render-contract.mjs", import.meta.url),
+    );
+    const contract = execFileSync(process.execPath, [cli, target], {
+      encoding: "utf8",
+    });
+    expect(contract).toContain(
+      `capabilities {\n  +${version}\n  +${target}Driver\n}`,
+    );
+    const orderedIndexes = (source: string) =>
+      Array.from(strip(source).matchAll(/^model (\w+) \{([\s\S]*?)^\}/gm))
+        .flatMap(([, model, body]) =>
+          Array.from(
+            body.matchAll(/@@index\(\[([^\]]+)\]/g),
+            ([, list]) => `${model}(${list})`,
+          ),
+        )
+        .filter((index) => index.includes("sort: Desc"))
+        .sort();
+    expect(
+      orderedIndexes(
+        contract.replace(/sort\((\w+), Desc\)/g, "$1(sort: Desc)"),
+      ),
+    ).toEqual(orderedIndexes(await read("schema.prisma")));
   });
 
   it("holds every sort: Desc index of schema.prisma in the companion SQL", async () => {

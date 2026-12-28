@@ -71,11 +71,11 @@ const nulWrites: Array<[string, (c: any) => unknown]> = [
       }),
   ],
   [
-    "createMany in two chunks, NUL in the last",
+    "chunked createMany, NUL in the last chunk",
     (c) => c.workflowRun.createMany({ data: bulk(`id-${NUL}`) }),
   ],
   [
-    "createMany in two chunks, NUL in the first",
+    "chunked createMany, NUL in the first chunk",
     (c) =>
       c.workflowRun.createMany({
         data: [run(`id-${NUL}`), ...bulk("bulk-last").slice(1)],
@@ -686,7 +686,23 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
       expect(row.updatedAt).toEqual(at);
     });
 
+    it.each([
+      "unbound",
+      "__unbound__",
+    ])("reads the SQLite contract in the %s namespace", async (name) => {
+      const contract = structuredClone(db.contract);
+      for (const part of [contract.storage, contract.domain]) {
+        const { unbound, __unbound__ } = part.namespaces;
+        part.namespaces = { [name]: unbound ?? __unbound__ };
+      }
+      const client = fromPrisma8(db, { contract });
+      expect(await client.workflowRun.count()).toBe(0);
+    });
+
     it("names the SQLite namespace, timestamp and text-status contract requirements", () => {
+      const namespace = db.contract.storage.namespaces.unbound
+        ? "unbound"
+        : "__unbound__";
       const changed = (change: (contract: any) => void) => {
         const contract = structuredClone(db.contract);
         change(contract);
@@ -700,19 +716,22 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
       ).toThrow(/unsupported contract target/);
       expect(
         changed((c) => {
-          delete c.domain.namespaces.__unbound__;
+          delete c.domain.namespaces[namespace];
         }),
-      ).toThrow(/`__unbound__`/);
+      ).toThrow(`\`${namespace}\``);
       expect(
         changed((c) => {
-          c.storage.namespaces.__unbound__.entries.table.workflow_runs.columns.createdAt.codecId =
+          c.storage.namespaces[
+            namespace
+          ].entries.table.workflow_runs.columns.createdAt.codecId =
             "pg/timestamp-string@1";
         }),
       ).toThrow(/workflow_runs.createdAt.*DateTime/);
       expect(
         changed((c) => {
-          c.storage.namespaces.__unbound__.entries.table.job_queue.columns.status.codecId =
-            "sqlite/integer@1";
+          c.storage.namespaces[
+            namespace
+          ].entries.table.job_queue.columns.status.codecId = "sqlite/integer@1";
         }),
       ).toThrow(/job_queue.status.*String/);
     });
@@ -961,7 +980,7 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
       ).toEqual({ value: 2 });
     });
 
-    it("chunks at SQLite's 32766 binds and rolls back every chunk on a later violation", async () => {
+    it("stays within SQLite's bind limit and rolls back every chunk on a later violation", async () => {
       const data = Array.from({ length: 5000 }, (_, i) => run(`chunk-${i}`));
       await prisma.workflowRun.create({ data: run("chunk-4999") });
       await expect(prisma.workflowRun.createMany({ data })).rejects.toSatisfy(
@@ -1258,6 +1277,8 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
         await tx.orm.WorkflowLog.create({ level: "INFO", message: "consumer" });
         const own: any = fromPrisma8(tx, { contract: db.contract });
         expect(own.$databaseType).toBe("sqlite");
+        expect(own.$inTransaction).toBe(true);
+        expect(own.$transaction).toBeUndefined();
         await own.workflowRun.create({ data: run("consumer") });
         await own.$executeRaw`UPDATE workflow_runs SET priority = ${7} WHERE id = ${"consumer"}`;
         expect(
@@ -1382,7 +1403,7 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
     });
 
     it.skipIf(nulCut)(
-      "stores a NUL whole, also through a two-chunk createMany",
+      "stores a NUL whole, also through a chunked createMany",
       async () => {
         const last = `id-${NUL}`;
         await prisma.workflowRun.createMany({ data: bulk(last) });

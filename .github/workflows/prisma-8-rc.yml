@@ -1,9 +1,8 @@
-name: Prisma 8 release candidates
+name: Latest Prisma 8
 
-# The workspace pins an exact Prisma 8 release-candidate pair (see
-# packages/prisma-fixtures/v8/package.json). This workflow installs the newest
-# pair on npm instead, runs the Prisma 8 Postgres and SQLite suites, and opens
-# an issue when they fail, so a break shows up here before the pin is moved.
+# Exercise the newest Prisma 8 packages, including SQLite Early Access,
+# without moving the release candidates pinned in the workspace. Install
+# the runtime peers explicitly so pnpm can't reuse a pinned RC target.
 
 on:
   schedule:
@@ -57,6 +56,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/workflow_engine_test
       PRISMA_MAJOR: "8"
+      PRISMA_FIXTURE_CONTRACT: ${{ github.workspace }}/current.prisma
 
     steps:
       - name: Checkout
@@ -80,12 +80,20 @@ jobs:
           --filter @bratsos/workflow-engine-host-serverless
           --filter "./packages/prisma-fixtures/*"
 
-      - name: Install the newest Prisma 8 pair
+      - name: Install the newest Prisma 8 Postgres packages
         run: >-
           pnpm --filter workflow-engine-prisma-v8
           add --save-exact
           "prisma@${{ needs.resolve.outputs.prisma }}"
           "@prisma/orm-postgres@${{ needs.resolve.outputs.orm-postgres }}"
+          "@prisma/orm-target-postgres@${{ needs.resolve.outputs.orm-postgres }}"
+          "@prisma/orm-framework@${{ needs.resolve.outputs.prisma }}"
+          "@prisma/orm-family-sql@${{ needs.resolve.outputs.prisma }}"
+          "@prisma/orm-toolchain@${{ needs.resolve.outputs.prisma }}"
+          "temporal-polyfill@^1.0.8" "pg@^8.22.0"
+
+      - name: Render the Postgres contract
+        run: node packages/workflow-engine/prisma/render-contract.mjs postgres > "$PRISMA_FIXTURE_CONTRACT"
 
       - name: Generate Prisma client
         run: pnpm --filter @bratsos/workflow-engine run prisma:generate
@@ -128,6 +136,7 @@ jobs:
       PRISMA_MAJOR: "8"
       SQLITE8_KERNEL_SQLITE: "1"
       NODE_ENV: test
+      PRISMA_FIXTURE_CONTRACT: ${{ github.workspace }}/current.prisma
 
     steps:
       - name: Checkout
@@ -151,12 +160,20 @@ jobs:
           --filter @bratsos/workflow-engine-host-serverless
           --filter "./packages/prisma-fixtures/*"
 
-      - name: Install the newest Prisma 8 pair
+      - name: Install the newest Prisma 8 SQLite packages
         run: >-
           pnpm --filter workflow-engine-prisma-v8-sqlite
           add --save-exact
           "prisma@${{ needs.resolve.outputs.prisma }}"
           "@prisma/orm-sqlite@${{ needs.resolve.outputs.orm-sqlite }}"
+          "@prisma/orm-target-sqlite@${{ needs.resolve.outputs.orm-sqlite }}"
+          "@prisma/orm-framework@${{ needs.resolve.outputs.prisma }}"
+          "@prisma/orm-family-sql@${{ needs.resolve.outputs.prisma }}"
+          "@prisma/orm-toolchain@${{ needs.resolve.outputs.prisma }}"
+          "temporal-polyfill@^1.0.8"
+
+      - name: Render the SQLite contract
+        run: node packages/workflow-engine/prisma/render-contract.mjs sqlite > "$PRISMA_FIXTURE_CONTRACT"
 
       - name: Build engine for the console Prisma 8 shim import
         run: pnpm --filter @bratsos/workflow-engine run build
@@ -192,13 +209,13 @@ jobs:
       - name: Open or update the issue
         run: |
           label="prisma-8-rc"
-          gh label create "$label" --color D93F0B --description "Newest Prisma 8 release candidates break the suites" 2>/dev/null || true
-          body="The weekly run against the newest Prisma 8 pair failed: prisma ${PRISMA:-unresolved}, @prisma/orm-postgres ${ORM_POSTGRES:-unresolved}, @prisma/orm-sqlite ${ORM_SQLITE:-unresolved}.
+          gh label create "$label" --color D93F0B --description "Newest Prisma 8 packages break the suites" 2>/dev/null || true
+          body="The weekly run failed with prisma ${PRISMA:-unresolved}, @prisma/orm-postgres ${ORM_POSTGRES:-unresolved}, @prisma/orm-sqlite ${ORM_SQLITE:-unresolved}.
 
           Run: ${RUN_URL}"
           existing="$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
-            gh issue create --label "$label" --title "Prisma 8 release candidates break the suites" --body "$body"
+            gh issue create --label "$label" --title "Latest Prisma 8 packages break the suites" --body "$body"
           fi

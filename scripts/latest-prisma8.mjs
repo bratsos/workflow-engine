@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// Prints the newest Prisma 8 release (a release candidate until 8.0.0 ships) of
-// `prisma`, `@prisma/orm-postgres` and `@prisma/orm-sqlite` on npm, as
-// `name=version` lines. Under GitHub Actions they go to $GITHUB_OUTPUT too.
-// Dev, integration and other tagged builds do not match the pattern.
+// Print the newest Prisma 8 releases on npm as `name=version` lines.
+// Under GitHub Actions they go to $GITHUB_OUTPUT too.
+// SQLite ships on the Early Access channel. Ignore dev and integration builds.
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
@@ -11,12 +10,13 @@ const PACKAGES = {
   "orm-postgres": "@prisma/orm-postgres",
   "orm-sqlite": "@prisma/orm-sqlite",
 };
-const RELEASE = /^8\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/;
+const RELEASE = /^8\.(\d+)\.(\d+)(?:-(rc|ea)\.(\d+))?$/;
 
-// Higher minor, patch, then rc number; a final release beats its own candidates.
+// For the same minor and patch, prefer final, then RC, then Early Access.
 const rank = (version) => {
-  const [, minor, patch, rc] = version.match(RELEASE);
-  return [Number(minor), Number(patch), rc === undefined ? Infinity : Number(rc)];
+  const [, minor, patch, channel, build] = version.match(RELEASE);
+  const priority = channel === "ea" ? 0 : channel === "rc" ? 1 : 2;
+  return [Number(minor), Number(patch), priority, Number(build ?? 0)];
 };
 const newer = (a, b) => {
   const [ra, rb] = [rank(a), rank(b)];
@@ -30,7 +30,10 @@ for (const [key, name] of Object.entries(PACKAGES)) {
     execFileSync("npm", ["view", name, "versions", "--json"], {
       encoding: "utf8",
     }),
-  ).filter((version) => RELEASE.test(version));
+  ).filter(
+    (version) =>
+      RELEASE.test(version) && (key === "orm-sqlite" || !version.includes("-ea.")),
+  );
   if (versions.length === 0) throw new Error(`npm lists no Prisma 8 ${name}`);
   lines.push(`${key}=${versions.sort(newer).at(-1)}`);
 }

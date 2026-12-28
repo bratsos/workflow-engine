@@ -1,7 +1,7 @@
 // Compares the schemas of two databases with pg_dump: `node schema-diff.mjs
 // <reference url> <candidate url>`. Exits 1 and prints the statements that
 // differ. The comparison ignores only what cannot matter to the engine:
-// - the prisma_contract schema, where Prisma 8 keeps its bookkeeping;
+// - Prisma 8's bookkeeping schema (prisma_contract on the RC, prisma on 8.0.1);
 // - column order inside CREATE TABLE (Prisma 8 creates columns alphabetically;
 //   the raw SQL names every column, including RETURNING "table".*, which is
 //   read by name);
@@ -19,7 +19,10 @@ const [reference, candidate] = process.argv.slice(2);
 if (!reference || !candidate) throw new Error("usage: schema-diff.mjs <reference url> <candidate url>");
 
 function statements(url) {
-  const dump = execFileSync("pg_dump", ["--schema-only", "--no-owner", "--no-privileges", url], {
+  const dump = execFileSync("pg_dump", [
+    "--schema-only", "--no-owner", "--no-privileges",
+    "--exclude-schema=prisma_contract", "--exclude-schema=prisma", url,
+  ], {
     encoding: "utf8",
   });
   const result = [];
@@ -36,7 +39,7 @@ function statements(url) {
       .join("\n")
       .replaceAll("CURRENT_TIMESTAMP", "now()")
       .replace(/pg_attver=\d+/g, "pg_attver=N");
-    if (!text.includes("prisma_contract")) result.push(text);
+    result.push(text);
     lines = [];
   }
   return new Set(result);

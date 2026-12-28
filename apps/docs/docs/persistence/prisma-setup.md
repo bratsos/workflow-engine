@@ -13,7 +13,7 @@ title: Prisma Setup
 
 One engine build runs on Prisma 6, 7 and 8, against the same tables and the same conformance suites on each major. The setup differs, so pick the path first:
 
-| | Prisma 7 (default) | Prisma 6 | Prisma 8 (release candidate) |
+| | Prisma 7 (default) | Prisma 6 | Prisma 8 (pinned RC) |
 |---|---|---|---|
 | Schema file | `prisma/schema.prisma` | `prisma/schema.prisma` | `prisma/contract.prisma` for PostgreSQL; `prisma/contract.prisma` copied from `contract-sqlite.prisma` for SQLite |
 | Packages | `prisma`, `@prisma/client`, `@prisma/adapter-pg` for PostgreSQL; `@prisma/adapter-better-sqlite3` for SQLite | `prisma`, `@prisma/client` (native SQLite client) | `prisma` and the matching `@prisma/orm-postgres` or `@prisma/orm-sqlite` package (no `@prisma/client`) |
@@ -23,7 +23,7 @@ One engine build runs on Prisma 6, 7 and 8, against the same tables and the same
 | Console `--database-url` | PostgreSQL path; use `--config` for SQLite | PostgreSQL path; use `--config` for SQLite | no: use `--config` |
 
 * **New projects should start on Prisma 7.** Prisma 6 receives only security patches until 2026-11-19, per Prisma's [release status page](https://www.prisma.io/docs/orm/release-status).
-* **Prisma 8 is a release candidate.** Pin `prisma@8.0.0-rc.29` and the matching target package: `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. Do not use `latest` for the Prisma CLI or driver packages.
+* **Prisma 8** has separate instructions for the [current packages and the pinned release candidates](#prisma-8). Match the contract to your CLI version.
 * **Prisma 8 SQLite uses the same adapter option as Prisma 6 and 7.** Wrap the SQLite runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to each SQLite-aware adapter. `fromPrisma8` reads the target from `db.contract`; it takes no new options.
 * `npx prisma` without a local install now runs Prisma 8. A Prisma 6 or 7 project needs `prisma` as a local dependency, or `npx prisma` runs the wrong major.
 
@@ -459,7 +459,16 @@ npx prisma generate
 
 ## Prisma 8
 
-> **Release candidate.** Pin `prisma@8.0.0-rc.29` with the matching target package: `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. Do not use `latest` for these packages.
+**Prisma 8.0.1.** The weekly compatibility suite uses `prisma@8.0.1` with `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access). Install the matching runtime peers. To create a new contract, run the following command from your project root. Use `sqlite` in place of `postgres` for SQLite.
+
+```bash
+mkdir -p prisma
+node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres > prisma/contract.prisma
+```
+
+The renderer selects PostgreSQL 16 or SQLite 3.39 capabilities and includes all six descending indexes. If you already have a contract, render to a separate file and merge the capabilities and models. Emit the contract and let Prisma plan the indexes. Skip the baseline edits and `mixed-order-indexes.sql` described below.
+
+> **Pinned release candidates.** The remaining examples use the versions from regular CI, `prisma@8.0.0-rc.29` with `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. These versions use the shipped `.prisma` files directly.
 
 Prisma 8 has no `@prisma/client`, no `schema.prisma` and no model delegates. You write a *contract*, emit it, and talk to the database through the matching `postgres({ contract, url })` or `sqlite({ contract, path })` runtime. The engine's Prisma adapters expect the Prisma 6 and 7 client surface, so one wrapper, `fromPrisma8(db)`, gives a Prisma 8 client that surface. The adapters themselves are the same code on all three majors, and the engine imports nothing from Prisma.
 
@@ -536,7 +545,7 @@ Six indexes have a descending column, and the engine's queries depend on it:
 * `workflow_runs` and `job_queue`: `(status, priority DESC, createdAt)` serves the claim and the dequeue (`ORDER BY priority DESC, "createdAt" ASC`) without a sort node.
 * `workflow_runs`: `(createdAt DESC, id DESC)` and its `status`, `workflowId` and `tenantId` prefixes serve every newest-first listing, the console's included.
 
-A Prisma 8 contract cannot express a sort direction, so `contract.prisma` declares these six ascending and `mixed-order-indexes.sql` drops and recreates each one in a single transaction with its direction. Without the file everything still works, but a claim gets slower as pending rows pile up. Measured on Postgres 16 with every pending row at the default priority: a job claim at 10,000 pending jobs took 3.1 ms and at 100,000 took 51.6 ms (a sequential scan and sort of every row), against 0.04 ms and 0.03 ms with the indexes; a run claim at 100,000 pending runs took 70 ms against 0.11 ms; eight concurrent claim loops over 20,000 pending runs managed 260 claims a second against about 6,000. Nothing warns you. Prisma 8 cannot see sort direction, so `db verify`, `db verify --strict` (exit 0) and `migration plan` accept the ascending and the descending form alike. Check with `\d` in `psql`, below.
+The pinned release candidate cannot express a sort direction, so `contract.prisma` declares these six ascending and `mixed-order-indexes.sql` drops and recreates each one in a single transaction with its direction. Without the file everything still works, but a claim gets slower as pending rows pile up. Measured on Postgres 16 with every pending row at the default priority: a job claim at 10,000 pending jobs took 3.1 ms and at 100,000 took 51.6 ms (a sequential scan and sort of every row), against 0.04 ms and 0.03 ms with the indexes; a run claim at 100,000 pending runs took 70 ms against 0.11 ms; eight concurrent claim loops over 20,000 pending runs managed 260 claims a second against about 6,000. The pinned CLI cannot see sort direction, so `db verify`, `db verify --strict` (exit 0) and `migration plan` accept the ascending and the descending form alike. Check with `\d` in `psql`, below.
 
 * **Re-apply the file after anything that recreates one of the six indexes**: renaming one in the contract (`migration plan` and `db update` drop the old index and create the new one), or a `DROP INDEX` of your own followed by `db update`. The recreated index is ascending, and `db verify --strict` does not notice. Changing the columns of an index and keeping its name does not recreate it: `migration plan` and `db update` fail with `MIGRATION.PLANNING_FAILED` and tell you to use `migration new`. The file is idempotent (`DROP INDEX IF EXISTS`, then `CREATE INDEX`).
 * **If you manage schema changes with `migration plan` and `db migrate`**, put the six index definitions into the baseline migration instead of running the file by hand, so every environment gets them: plan it with `npx prisma migration plan --from @empty --name baseline`, then in the generated `migration.ts` find each of the six `createIndex` calls by its index name in the SQL file and replace its `columns: [...]` with ``expression: sql`"status", "priority" DESC, "createdAt"` `` (that index's column list from the SQL file). Run the file with `node` to re-emit `ops.json`, then `npx prisma db migrate --advance-ref db`.
@@ -1210,6 +1219,8 @@ On real files with delivery claims, omitting the outbox, idempotency or AI DELET
 
 #### Prisma 8 with SQLite
 
+For SQLite Early Access with Prisma 8.0.1, [render the SQLite contract](#prisma-8) and use the matching package versions. The example below uses the pinned release candidates.
+
 Prisma 8 SQLite uses `@prisma/orm-sqlite`, a SQLite contract, and the runtime's `path` option. Use Node.js 22.20+, 24.11+ or 26+: the Prisma 8 CLI declares `^22.18.0 || ^24.11.0 || >=26.0.0`, and 22.20.0 is the lowest Node 22 release this project tests and supports for SQLite (22.18 and 22.19 are not tested). This does not change the engine's general Node.js `>=22.11` requirement. CI runs the SQLite suite for each Prisma major on Node 24, for Prisma 6 and 7 also on 22.12.0, and for Prisma 8 also on its lowest releases, 22.20.0, 24.11.0 and 26.0.0. Text containing a NUL character needs Node.js 24.16+ or 26.1+: before that, `node:sqlite` stores the NUL but reads the value back cut at it, which would change a stage or step ID without an error, so the engine throws instead of writing it. This applies to every Node 22 release (22.23.5 is the latest checked), not to Prisma 6 and 7. The engine cannot see a NUL that is already in the file, for example text written on Node 24.16+ and then opened on an older Node: that value is read back cut at the NUL, with no error. Start with a new file so `db init` creates the database. The following setup starts from an empty directory:
 
 ```bash
@@ -1297,7 +1308,7 @@ The adapters do not use Prisma 8's `db.prepare`. It relies on named statements, 
 
 ## Database Indexes
 
-Verify that your index declarations (`@@index`) are preserved. On Prisma 8 the six indexes with a descending column come from [`mixed-order-indexes.sql`](#the-mixed-order-indexes), not from the contract. The ones that matter operationally:
+Verify that your index declarations (`@@index`) are preserved. On the pinned Prisma 8 release candidate, the six indexes with a descending column come from [`mixed-order-indexes.sql`](#the-mixed-order-indexes). Prisma 8.0.1 uses the rendered contract. The ones that matter operationally:
 * `workflow_runs`: `[status, priority DESC, createdAt]` serves the run claim; the four `(…, createdAt DESC, id DESC)` indexes serve every "newest first" listing (the console's included) as one index range scan; `[definitionVersion]` and `[status, workflowId, definitionVersion]` serve the version-filtered claim and `run.listVersions`.
 * For `ai_calls`, indexes on `[tenantId, createdAt]`, `[workflowRunId]`, `[createdAt]` and `[textExpiresAt]` support attribution and retention lookups. `prompt` and `response` remain required.
 * The `idempotency_keys` indexes on `[workflowRunId]` and `[createdAt]` support lookups by run and by key age.
