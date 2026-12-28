@@ -25,7 +25,10 @@ exports.createSqliteDb = (file) => {
   generateOnce(
     generated,
     [
-      readFileSync(join(__dirname, "../../workflow-engine/prisma/contract-sqlite.prisma"), "utf8"),
+      readFileSync(
+        process.env.PRISMA_SQLITE_FIXTURE_CONTRACT ?? join(__dirname, "../../workflow-engine/prisma/contract-sqlite.prisma"),
+        "utf8",
+      ),
       readFileSync(join(__dirname, "prisma.config.ts"), "utf8"),
       ...["prisma", "@prisma/orm-sqlite"].map((name) => moduleRequire(`${name}/package.json`).version),
     ],

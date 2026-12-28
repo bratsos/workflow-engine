@@ -214,6 +214,9 @@ const REQUIRED_TABLES = [
 const OPTIONAL_TABLES = ["workflow_definitions", "workflow_blobs"];
 /** The most bind parameters Postgres takes in one statement. */
 const MAX_PARAMS = 65_535;
+// SQLite allows 32,766 binds, but building a plan that large on Prisma 8
+// can exhaust the transaction deadline before the next chunk executes.
+const SQLITE_INSERT_PARAMS = 4_096;
 
 const fail = (message: string): never => {
   throw new Error(`fromPrisma8: ${message}`);
@@ -350,10 +353,14 @@ function buildPlan(x: Executor, q: Sql, spec?: Record<string, string>) {
   };
 }
 
-/** The shared root connection of a SQLite client: it has `transaction`, a transaction's `tx` does not. */
-const sqliteRoot = (x: Executor, plan: { meta?: { target?: string } }) =>
-  !postgres(plan) &&
+// Prisma 8.0.1 also exposes transaction() on tx for savepoints. Only the
+// root carries the contract. A tx must never enter the root's write queue.
+const isRoot = (x: Executor): x is Prisma8Db =>
+  "contract" in x &&
   typeof (x as Partial<Prisma8Db>).transaction === "function";
+
+const sqliteRoot = (x: Executor, plan: { meta?: { target?: string } }) =>
+  !postgres(plan) && isRoot(x);
 
 const affected = async (x: Executor, q: Sql): Promise<number> => {
   const { plan } = buildPlan(x, q);
@@ -1045,6 +1052,8 @@ export async function rowsOf(
     const gate = gateOf(x);
     if (!gate) rows = await x.query(wire.plan).toArray();
     else {
+      // Register with the file before counting this root's first read.
+      await gate.ready;
       while (gate.closed) await gate.closed;
       gate.reading++;
       gate.adapter++;
@@ -1529,7 +1538,8 @@ function insert(m: Model, data: Row[]): Sql[] {
     one.t(")");
     if (
       statements.length === 0 ||
-      q.values.length + one.values.length > (m.sqlite ? 32_766 : MAX_PARAMS)
+      q.values.length + one.values.length >
+        (m.sqlite ? SQLITE_INSERT_PARAMS : MAX_PARAMS)
     ) {
       statements.push((q = new Sql().t(head)));
     } else q.t(", ");
@@ -1841,6 +1851,10 @@ async function joinFile(
     joined.gates.delete(gate);
     drop();
   };
+  // A commit may have closed the file's readers just before this root
+  // joined. Its snapshot missed us. Wait for it before taking a read lock.
+  const closing = [...joined.gates].find((other) => other.closed)?.closed;
+  if (closing) await closing;
 }
 
 function queueOf(db: object): WriteQueue {
@@ -2290,9 +2304,8 @@ function delegate(x: Executor, m: Model, schedule?: Schedule) {
       };
       // Atomic, as one statement is on 6 and 7: on a root client the chunks
       // share a transaction, inside a `tx` they use it.
-      return statements.length > 1 &&
-        typeof (e as Partial<Prisma8Db>).transaction === "function"
-        ? transactionOf(e as Prisma8Db, run)
+      return statements.length > 1 && isRoot(e)
+        ? transactionOf(e, run)
         : run(e);
     }),
     update: op("update", ["where", "data", "select"], async (e, a) => {
@@ -2383,9 +2396,15 @@ function delegate(x: Executor, m: Model, schedule?: Schedule) {
 // The client
 // ============================================================================
 
+function namespaceOf(contract: Partial<Contract>) {
+  if (contract.target === "postgres") return "public";
+  // Prisma 8 renamed SQLite's implicit namespace after the release candidates.
+  return contract.storage?.namespaces?.unbound ? "unbound" : "__unbound__";
+}
+
 function describe(contract: Contract): Record<string, Model> {
   const sqlite = contract.target === "sqlite";
-  const namespace = sqlite ? "__unbound__" : "public";
+  const namespace = namespaceOf(contract);
   const { table: tables, native_enum: enums } =
     contract.storage.namespaces[namespace]!.entries;
   const models: Record<string, Model> = {};
@@ -2514,7 +2533,7 @@ export function fromPrisma8(
     );
   }
   const sqlite = c.target === "sqlite";
-  const namespace = sqlite ? "__unbound__" : "public";
+  const namespace = namespaceOf(c);
   if (
     !c.storage?.namespaces?.[namespace] ||
     !c.domain?.namespaces?.[namespace]
@@ -2527,7 +2546,7 @@ export function fromPrisma8(
   const byTable = Object.fromEntries(
     Object.values(models).map((m) => [m.table, m]),
   );
-  const root = typeof (db as Partial<Prisma8Db>).transaction === "function";
+  const root = isRoot(db);
   const queue = sqlite && root ? queueOf(db) : undefined;
   if (queue && !readGates.has(db))
     readGates.set(db, { reading: 0, adapter: 0, progress: 0 });

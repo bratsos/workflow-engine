@@ -12,7 +12,10 @@ function contractPath(statusEnumName) {
   }
   const dir = join(generated, `enum-${statusEnumName}`);
   const source = join(dir, "contract.prisma");
-  const contract = readFileSync(join(__dirname, "../../workflow-engine/prisma/contract.prisma"), "utf8")
+  const contract = readFileSync(
+    process.env.PRISMA_FIXTURE_CONTRACT ?? join(__dirname, "../../workflow-engine/prisma/contract.prisma"),
+    "utf8",
+  )
     .replace(/^native_enum Status(?=\s*\{)/m, `native_enum ${statusEnumName}`)
     .replace(/^([ \t]*\w+[ \t]+)pg\.enum\(Status\)/gm, `$1pg.enum(${statusEnumName})`);
   const versions = ["prisma", "@prisma/orm-postgres"].map((name) => require(`${name}/package.json`).version);
