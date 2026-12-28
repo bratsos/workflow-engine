@@ -71,6 +71,7 @@
     "postgres-run-notifications",
     "prefix-read-bindings",
     "prisma-7-driver-adapter-fixes",
+    "prisma-8-compatibility",
     "prisma-8-sqlite",
     "prisma-8-support",
     "process-wide-logger",

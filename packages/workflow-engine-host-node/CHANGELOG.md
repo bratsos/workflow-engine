@@ -1,5 +1,14 @@
 # @bratsos/workflow-engine-host-node
 
+## 0.5.0-alpha.11
+
+### Patch Changes
+
+- Updated dependencies [e2ca533]
+  - @bratsos/workflow-engine@1.0.0-alpha.24
+
+Tested on: Node 22, 24; Bun 1.4.2; Prisma 6 6.19.3, 7 7.10.1, 8 8.0.0-rc.29 (@prisma/orm-postgres 8.0.0-rc.21).
+
 ## 0.5.0-alpha.10
 
 ### Patch Changes
