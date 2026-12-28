@@ -26,7 +26,7 @@ exports.createSqliteDb = (file) => {
     generated,
     [
       readFileSync(
-        process.env.PRISMA_FIXTURE_CONTRACT ?? join(__dirname, "../../workflow-engine/prisma/contract-sqlite.prisma"),
+        process.env.PRISMA_SQLITE_FIXTURE_CONTRACT ?? join(__dirname, "../../workflow-engine/prisma/contract-sqlite.prisma"),
         "utf8",
       ),
       readFileSync(join(__dirname, "prisma.config.ts"), "utf8"),

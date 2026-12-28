@@ -136,7 +136,8 @@ jobs:
       PRISMA_MAJOR: "8"
       SQLITE8_KERNEL_SQLITE: "1"
       NODE_ENV: test
-      PRISMA_FIXTURE_CONTRACT: ${{ github.workspace }}/current.prisma
+      # The Postgres suite also uses SQLite. Each target needs its own override.
+      PRISMA_SQLITE_FIXTURE_CONTRACT: ${{ github.workspace }}/current-sqlite.prisma
 
     steps:
       - name: Checkout
@@ -173,7 +174,7 @@ jobs:
           "temporal-polyfill@^1.0.8"
 
       - name: Render the SQLite contract
-        run: node packages/workflow-engine/prisma/render-contract.mjs sqlite > "$PRISMA_FIXTURE_CONTRACT"
+        run: node packages/workflow-engine/prisma/render-contract.mjs sqlite > "$PRISMA_SQLITE_FIXTURE_CONTRACT"
 
       - name: Build engine for the console Prisma 8 shim import
         run: pnpm --filter @bratsos/workflow-engine run build
