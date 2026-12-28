@@ -338,7 +338,7 @@ To support console queries efficiently, ensure the following composite indexes f
 - `job_queue(status, createdAt)`
 - `outbox_events(dlqAt)`
 
-On Postgres with Prisma 8, the engine's `mixed-order-indexes.sql` sets the sort direction for these indexes (see 05-persistence-setup.md).
+The [rendered Prisma 8.0.1 contract](05-persistence-setup.md#prisma-8) specifies the descending indexes. Only the pinned PostgreSQL release candidate needs `mixed-order-indexes.sql`.
 
 ## Testing
 
