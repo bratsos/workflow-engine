@@ -28,6 +28,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: "24"
+          # The resolver only runs npm view. Auto-detection would try to cache pnpm.
+          package-manager-cache: false
 
       - name: Find the newest Prisma 8 versions on npm
         id: pair
