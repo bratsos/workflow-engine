@@ -532,9 +532,7 @@ The console's list views are "newest first, optionally narrowed", paged on
 a `(createdAt, id)` keyset. The reference schema carries the composite
 indexes for exactly those orderings — see
 [Prisma setup](../persistence/prisma-setup.md). Without them the runs list
-sequentially scans `workflow_runs`. On Prisma 8 the descending ones come
-from [`mixed-order-indexes.sql`](../persistence/prisma-setup.md#the-mixed-order-indexes),
-because a contract cannot express a sort direction.
+sequentially scans `workflow_runs`. The rendered Prisma 8.0.1 contract includes the descending indexes. Only the pinned PostgreSQL release candidate needs [`mixed-order-indexes.sql`](../persistence/prisma-setup.md#the-mixed-order-indexes).
 
 There is deliberately no total count and no page numbers: counting a large
 run table is the expensive query the console exists to avoid issuing. On

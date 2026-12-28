@@ -459,14 +459,17 @@ npx prisma generate
 
 ## Prisma 8
 
-**Prisma 8.0.1.** The weekly compatibility suite uses `prisma@8.0.1` with `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access). Install the matching runtime peers. To create a new contract, run the following command from your project root. Use `sqlite` in place of `postgres` for SQLite.
+**Prisma 8.0.1.** The weekly compatibility suite tests `prisma@8.0.1` with `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access). Follow the [installation commands](../getting-started/installation.md) for your target. Both runtimes require `temporal-polyfill@^1.0.8`. If your package manager skips peer dependencies, also install `@prisma/orm-framework`, `@prisma/orm-family-sql` and `@prisma/orm-toolchain` at `8.0.1` plus `@prisma/orm-target-postgres@8.0.1` or `@prisma/orm-target-sqlite@8.0.1-ea.0`.
+
+For a new project, run the following command from its root. If you already have a contract, render to a separate file and merge the capabilities and models to preserve your application’s tables.
 
 ```bash
 mkdir -p prisma
 node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres > prisma/contract.prisma
+# For SQLite, use sqlite in place of postgres.
 ```
 
-The renderer selects PostgreSQL 16 or SQLite 3.39 capabilities and includes all six descending indexes. If you already have a contract, render to a separate file and merge the capabilities and models. Emit the contract and let Prisma plan the indexes. Skip the baseline edits and `mixed-order-indexes.sql` described below.
+The renderer selects PostgreSQL 16 or SQLite 3.39 capabilities and includes all six descending indexes. Configure [PostgreSQL](#2-configure-and-emit) or [SQLite](#2-sqlite-setup-prisma-6-7-and-8) in `prisma.config.ts` with this contract. For a fresh database run `npx prisma contract emit`, `npx prisma db init` and `npx prisma db verify --strict`. Skip the baseline edits and `mixed-order-indexes.sql` described below.
 
 > **Pinned release candidates.** The remaining examples use the versions from regular CI, `prisma@8.0.0-rc.29` with `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. These versions use the shipped `.prisma` files directly.
 

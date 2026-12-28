@@ -11,8 +11,8 @@ Read the project's `package.json` (and `prisma.config.ts`) before writing any se
 | `@prisma/client` 7 + `@prisma/adapter-pg` (default PostgreSQL path) | 7 | `prisma/schema.prisma` from the package, URL in `prisma.config.ts` | `new PrismaClient({ adapter: new PrismaPg({ connectionString }) })` |
 | `@prisma/client` 7 + `@prisma/adapter-better-sqlite3` | 7 | SQLite-converted `prisma/schema.prisma`, URL in `prisma.config.ts` | `new PrismaClient({ adapter: new PrismaBetterSqlite3({ url }) })` |
 | `@prisma/client` 6 | 6 | PostgreSQL: `prisma/schema.prisma`; SQLite: converted schema plus datasource URL | PostgreSQL: `new PrismaClient()`; SQLite: `new PrismaClient({ datasourceUrl })` with `connection_limit=1` |
-| `@prisma/orm-postgres` and `prisma` 8, a `contract.prisma`, no `@prisma/client` | 8 | `prisma/contract.prisma` from the package | `fromPrisma8(db)` ([Prisma 8](#prisma-8)) |
-| `@prisma/orm-sqlite` and `prisma` 8, a SQLite `contract.prisma`, no `@prisma/client` | 8 | `prisma/contract-sqlite.prisma` from the package | `fromPrisma8(db)` with `{ databaseType: "sqlite" }` |
+| `@prisma/orm-postgres` and `prisma` 8, a `contract.prisma`, no `@prisma/client` | 8 | `render-contract.mjs postgres` for 8.0.1, `prisma/contract.prisma` for the pinned RC | `fromPrisma8(db)` ([Prisma 8](#prisma-8)) |
+| `@prisma/orm-sqlite` and `prisma` 8, a SQLite `contract.prisma`, no `@prisma/client` | 8 | `render-contract.mjs sqlite` for 8.0.1, `prisma/contract-sqlite.prisma` for the pinned RC | `fromPrisma8(db)` with `{ databaseType: "sqlite" }` |
 
 - If the project has none yet: use **Prisma 7**. Prisma 6 receives only security patches until 2026-11-19 (https://www.prisma.io/docs/orm/release-status).
 - **The standard CI suite pins Prisma 8 release candidates.** For the same setup, use `prisma@8.0.0-rc.29` with `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. The PostgreSQL target needs Node 22.18+/24.11+/26+, TypeScript 5.9+ and PostgreSQL 15+; see the Prisma 8 SQLite section for that target's tested Node floor.
@@ -38,7 +38,7 @@ Before creating persistence instances, verify your Prisma schema:
 - [ ] `IdempotencyKey` model exists (required for command idempotency keys)
 - [ ] `Status` has all values: PENDING, RUNNING, SUSPENDED, COMPLETED, FAILED, CANCELLED, SKIPPED. PostgreSQL uses a native enum; Prisma 8 SQLite uses text.
 - [ ] Table names use `@@map` (e.g., `@@map("workflow_runs")`)
-- [ ] Run `prisma db push` or `prisma migrate dev` after schema changes (Prisma 8: `prisma contract emit`, then `prisma db init` / `db update`, then re-apply `mixed-order-indexes.sql` if the step recreated one of the six descending indexes; see [Prisma 8](#prisma-8))
+- [ ] Run `prisma db push` or `prisma migrate dev` after schema changes (Prisma 8: `prisma contract emit`, then `prisma db init` / `db update`, then re-apply `mixed-order-indexes.sql` only if the pinned PostgreSQL RC recreated one of the six descending indexes; see [Prisma 8](#prisma-8))
 
 **Common Errors:**
 | Error | Cause | Fix |
@@ -1063,7 +1063,7 @@ A SQLite file belongs to the Prisma major that created it: Prisma 6 stores `Date
 
 ## Prisma 8
 
-For `prisma@8.0.1`, use `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` with matching peers. Run `node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres` (or `sqlite`) to print a contract with the target capabilities and native index ordering. Merge it into your contract and skip the manual index SQL and migration edits.
+For `prisma@8.0.1`, use `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access) and install the [matching runtime peers](https://workflow-engine.dev/persistence/prisma-setup#prisma-8). Both targets require `temporal-polyfill`. Run `node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres` (or `sqlite`) to print a contract with the target capabilities and native index ordering. Merge it into your contract and skip the manual index SQL and migration edits.
 
 The examples below use the pinned release candidates. Pin `prisma@8.0.0-rc.29` with the target package: `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. It requires an ES module project (`"type": "module"`), `skipLibCheck: true` (the AI SDK's types import `json-schema`, which ships none), and TypeScript 5.9+. This section covers the PostgreSQL target: it needs Node 22.18+/24.11+/26+, PostgreSQL 15+, `psql`, and the engine's tables in the `public` namespace. The SQLite target has a separate Node floor and setup below. Prisma 8 has no `@prisma/client`, `schema.prisma`, `generate`, `migrate dev` or `db push`. Re-test before moving either pin.
 
@@ -1515,7 +1515,7 @@ npx prisma migrate deploy
 npx prisma generate
 ```
 
-On Prisma 8 edit `prisma/contract.prisma`, run `npx prisma contract emit`, then `npx prisma db update` (no migration history) or `npx prisma migration plan` and `npx prisma db migrate --advance-ref db`, because plain `db migrate` leaves the next `migration plan` failing with `MIGRATION.PLAN_ORIGIN_UNKNOWN`. The error prints three commands; run the first or the second: `npx prisma migration ref set db <contract>`, or `npx prisma migration plan --from <contract>`, where `<contract>` is the hash `npx prisma migration status` shows next to `@db`. Do not run the third, `migration plan --from @empty`, on a database that already has the tables: it plans every table again. Re-apply `mixed-order-indexes.sql` after any step that recreates one of the six descending indexes (renaming one in the contract, or a manual `DROP INDEX` then `db update`; the recreated index is ascending and `db verify --strict` does not notice).
+On Prisma 8 edit `prisma/contract.prisma`, run `npx prisma contract emit`, then `npx prisma db update` (no migration history) or `npx prisma migration plan` and `npx prisma db migrate --advance-ref db`, because plain `db migrate` leaves the next `migration plan` failing with `MIGRATION.PLAN_ORIGIN_UNKNOWN`. The error prints three commands; run the first or the second: `npx prisma migration ref set db <contract>`, or `npx prisma migration plan --from <contract>`, where `<contract>` is the hash `npx prisma migration status` shows next to `@db`. Do not run the third, `migration plan --from @empty`, on a database that already has the tables: it plans every table again. Only on the pinned PostgreSQL RC, re-apply `mixed-order-indexes.sql` after any step that recreates one of the six descending indexes (renaming one in the contract, or a manual `DROP INDEX` then `db update`; the recreated index is ascending and `db verify --strict` does not notice).
 
 ## Transactional enqueue from SQL (PostgreSQL)
 

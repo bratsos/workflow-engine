@@ -98,14 +98,20 @@ npm install -D prisma@6
 
 For SQLite on Prisma 6 or 7, changing only `provider` is not enough: use the full shipped-schema conversion, Prisma 6's `connection_limit=1`, or Prisma 7's `@prisma/adapter-better-sqlite3`. Follow the [clean-room SQLite setup](../persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
 
-**Prisma 8** is a release candidate with its own short path. Pin `prisma@8.0.0-rc.29` with the matching target package: `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. There is no `@prisma/client` on Prisma 8. The Postgres target needs Node.js 22.18+, 24.11+ or 26+, TypeScript 5.9+ and PostgreSQL 15+.
+**Prisma 8.0.1** uses a contract and a target runtime. Install the CLI and choose one database in an ES module project.
 
 ```bash
-npm install --save-exact @prisma/orm-postgres@8.0.0-rc.21
-npm install --save-dev --save-exact prisma@8.0.0-rc.29
-npm install temporal-polyfill   # a peer of @prisma/orm-postgres; yarn classic and pnpm without auto-install-peers skip it
+# PostgreSQL 16
+npm install --save-exact @prisma/orm-postgres@8.0.1 pg@^8.22.0 temporal-polyfill@^1.0.8
+npm install --save-dev --save-exact prisma@8.0.1 @types/pg@^8.20.0
 ```
 
-For SQLite, install `@prisma/orm-sqlite@8.0.0-rc.21` instead of `@prisma/orm-postgres`; `temporal-polyfill` is not part of that SQLite install path. Follow [Prisma 8 SQLite setup](../persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8) for the ESM project, SQLite contract, database file and client. Wrap either target with `fromPrisma8(db)`; SQLite-aware adapters take `{ databaseType: "sqlite" }`.
+```bash
+# SQLite (Early Access)
+npm install --save-exact @prisma/orm-sqlite@8.0.1-ea.0 temporal-polyfill@^1.0.8
+npm install --save-dev --save-exact prisma@8.0.1
+```
 
-> **Note:** `@ai-sdk/google` and `@openrouter/ai-sdk-provider` are direct dependencies of `@bratsos/workflow-engine`; OpenRouter's Batch API is called over plain HTTP and needs no additional SDK. The Prisma adapters never import `@prisma/client` themselves — you pass them the client you generated, so Prisma 7's `prisma-client` generator with a custom `output` works unchanged. The engine also ships its reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` (Prisma 6 and 7) and its Prisma 8 contract at `node_modules/@bratsos/workflow-engine/prisma/contract.prisma`; see [Prisma Setup](../persistence/prisma-setup.md).
+Use the [Prisma 8 setup](../persistence/prisma-setup.md#prisma-8) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories. Existing projects on the pinned release candidates can keep their current versions and contracts.
+
+> **Note:** `@ai-sdk/google` and `@openrouter/ai-sdk-provider` are direct dependencies of `@bratsos/workflow-engine`; OpenRouter's Batch API is called over plain HTTP and needs no additional SDK. The Prisma adapters never import `@prisma/client` themselves — you pass them the client you generated, so Prisma 7's `prisma-client` generator with a custom `output` works unchanged. The engine also ships its reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` (Prisma 6 and 7) and a [Prisma 8 contract renderer](../persistence/prisma-setup.md#prisma-8); see [Prisma Setup](../persistence/prisma-setup.md).

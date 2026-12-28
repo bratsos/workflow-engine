@@ -97,17 +97,21 @@ The engine supports Prisma 6, 7 and 8. Install `prisma` as a local dependency: `
 
 **Prisma 7** uses `@prisma/adapter-pg` on PostgreSQL and `@prisma/adapter-better-sqlite3` on SQLite. The SQLite path is tested with Prisma and its adapter at `7.10.1`; the full clean-room schema conversion and client setup are in [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
 
-**Prisma 8** is a release candidate with its own short path. Pin `prisma@8.0.0-rc.29` with the target package: `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. Prisma 8 has no `@prisma/client`:
+**Prisma 8.0.1** uses a contract and a target runtime. Install the CLI and choose one database in an ES module project.
 
 ```bash
-npm install --save-exact @prisma/orm-postgres@8.0.0-rc.21
-npm install --save-dev --save-exact prisma@8.0.0-rc.29
-npm install temporal-polyfill   # a peer of @prisma/orm-postgres; yarn classic and pnpm without auto-install-peers skip it
+# PostgreSQL 16
+npm install --save-exact @prisma/orm-postgres@8.0.1 pg@^8.22.0 temporal-polyfill@^1.0.8
+npm install --save-dev --save-exact prisma@8.0.1 @types/pg@^8.20.0
 ```
 
-For SQLite, install `@prisma/orm-sqlite@8.0.0-rc.21` instead of the Postgres driver. Copy the package's `prisma/contract-sqlite.prisma`, emit it, and initialise a new file with `prisma db init`; the full setup is in [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8). Both Prisma 8 routes use `fromPrisma8(db)`; SQLite factories also take `{ databaseType: "sqlite" }`.
+```bash
+# SQLite (Early Access)
+npm install --save-exact @prisma/orm-sqlite@8.0.1-ea.0 temporal-polyfill@^1.0.8
+npm install --save-dev --save-exact prisma@8.0.1
+```
 
-Then follow "Prisma 8" under [Database Setup](#1-database-setup) below for the Postgres contract and setup.
+Use the [Prisma 8 setup](#prisma-8-database-setup) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories. Existing projects on the pinned release candidates can keep their current versions and contracts.
 
 > `@ai-sdk/google` and `@openrouter/ai-sdk-provider` are direct dependencies of `@bratsos/workflow-engine`. OpenRouter models and OpenRouter `:batch` processing need no extra vendor SDK; when `@ai-sdk/anthropic` / `@ai-sdk/openai` is absent and OpenRouter can batch the model, automatic fallback forwards the client options. A provider policy permits fallback with an unset `baseURL` or the canonical OpenRouter base URL.
 
@@ -137,7 +141,7 @@ npm install @bratsos/workflow-engine-console
 
 ### 1. Database Setup
 
-The engine requires persistence tables. The package ships the reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` for Prisma 6 and 7. Prisma 8 uses `contract.prisma` for PostgreSQL or `contract-sqlite.prisma` for SQLite; see [Prisma 8](#prisma-8-database-setup) after this section. Add the models to your schema (in a project with no schema yet, copy the whole Prisma 6 or 7 file: it carries the `generator` and `datasource` blocks too):
+The engine requires persistence tables. The package ships the reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` for Prisma 6 and 7. For Prisma 8, follow [Prisma 8 database setup](#prisma-8-database-setup) below. Add the models to your schema (in a project with no schema yet, copy the whole Prisma 6 or 7 file: it carries the `generator` and `datasource` blocks too):
 
 ```prisma
 // schema.prisma
@@ -527,11 +531,11 @@ Prisma 7 sets the URL in `prisma.config.ts` (`defineConfig({ schema: "prisma/sch
 
 #### Prisma 8 database setup
 
-Prisma 8 has no `schema.prisma`, `generate`, `migrate dev` or `db push`. Copy the shipped contract, emit it, create the tables, then give six indexes their descending order, which a contract cannot express:
+For a new PostgreSQL 16 database with Prisma 8.0.1, render the engine models and their index ordering. If you already have a contract, write the output to a separate file and merge the capabilities, enum and models into yours.
 
 ```bash
 mkdir -p prisma
-cp node_modules/@bratsos/workflow-engine/prisma/contract.prisma prisma/contract.prisma
+node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres > prisma/contract.prisma
 ```
 
 ```ts
@@ -550,17 +554,18 @@ export default definePrismaConfig({
 ```bash
 npx prisma contract emit    # writes prisma/contract.json and prisma/contract.d.ts
 npx prisma db init
-psql "$DATABASE_URL" -f node_modules/@bratsos/workflow-engine/prisma/mixed-order-indexes.sql
 npx prisma db verify --strict
 ```
 
-Keep `TimestampString(3)` timestamps and a native PostgreSQL status enum in the contract. If you rename the enum, pass its name as `statusEnumName` to `createPrismaWorkflowPersistence`. The SQL file needs `psql` installed where you run it. Prisma 8 cannot see sort direction, so `db verify --strict` passes without the descending indexes (check with `\d` in `psql`), and you re-apply `mixed-order-indexes.sql` after anything that recreates one of the six indexes (renaming one, or dropping and recreating it). Without them, with every pending row at the default priority, a job claim took 51.6 ms at 100,000 pending jobs against 0.03 ms. A PostgreSQL database created with Prisma 6 or 7 needs `prisma db sign` instead of `db init` and not the SQL file: its tables do not change. The full guide, including PostgreSQL adoption, migrations and the console, is [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#prisma-8).
+Keep `TimestampString(3)` timestamps and a native PostgreSQL status enum. If you rename the enum, pass its name as `statusEnumName` to `createPrismaWorkflowPersistence`. The rendered contract includes all six descending indexes. Skip `mixed-order-indexes.sql` with this contract.
+
+**Pinned release candidates.** With `prisma@8.0.0-rc.29` and either target at `8.0.0-rc.21`, use the shipped `prisma/contract.prisma` for PostgreSQL or `prisma/contract-sqlite.prisma` for SQLite. Only the pinned PostgreSQL setup needs the companion index SQL on a fresh database. See [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#prisma-8) for the RC instructions and for existing databases.
 
 For SQLite on Prisma 6 or 7, convert the complete shipped `prisma/schema.prisma` for SQLite: remove the native `Status` enum and `@db.Text`, convert the three status fields to `String`, and change `WorkflowRun.config` to `@default(dbgenerated("'{}'"))`. Prisma 6 uses its native client with `connection_limit=1`; Prisma 7 uses `@prisma/adapter-better-sqlite3@7.10.1`. The [full clean-room setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8) includes the conversion script and cross-platform absolute SQLite URL handling that preserves spaces and Unicode in file paths.
 
 For an existing SQLite file, use the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors). Run one major per file. Prisma 8 → 6 requires a fresh file.
 
-For Prisma 8 SQLite, copy `node_modules/@bratsos/workflow-engine/prisma/contract-sqlite.prisma` and configure `@prisma/orm-sqlite/config` with a new `file:./dev.db` connection. After `prisma contract emit` and `prisma db init`, build the client with `sqlite({ contract, path: "./dev.db" })`. Pass `createPrismaWorkflowPersistence(fromPrisma8(db), { databaseType: "sqlite" })` and the same option to the other SQLite-aware factories. See the [full SQLite setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
+For SQLite Early Access, replace `postgres` with `sqlite` in the render command and configure `@prisma/orm-sqlite/config` with a new `file:./dev.db` connection. After `prisma contract emit` and `prisma db init`, build the client with `sqlite({ contract, path: "./dev.db" })`. Pass `createPrismaWorkflowPersistence(fromPrisma8(db), { databaseType: "sqlite" })` and the same option to the other SQLite-aware factories. See the [full SQLite setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
 
 
 Upgrading from 0.13? The database checklist in `skills/workflow-engine/migrations/migrate-0.13-to-1.0.md` has the exact SQL (`workflow_steps`, the two `workflow_runs` columns, `workflow_definitions`, the index set above), `CONCURRENTLY` where it matters.
