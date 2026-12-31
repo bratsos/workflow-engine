@@ -139,7 +139,7 @@ and text policy to the rows it builds, including a helper given
 `ctx.aiLogger`. The stage logger sets the run ID on every row and fills only
 the run's tenant and labels a row lacks, under the row's own. Direct
 `ctx.aiLogger.logCall` and `logBatchResults` writes are stored as given, with
-those run fields, as in earlier releases.
+those run fields.
 A full-text TTL sets `textExpiresAt` on the row so
 `engine.prune({ aiCallText: { now } })` can clear it when due. Trace output
 requires `WORKFLOW_ENGINE_TRACE_TEXT=1` in addition to
@@ -159,9 +159,9 @@ Text capture controls the AI call row and trace output only. Under
 `store: "none"` or a TTL, a row's `metadata.error` is stored as
 `AI call failed` on every row a helper with that policy builds; a TTL row never stores the message, because text expiry does not clear
 metadata. A provider error message can contain text the provider echoed from
-the request. Outside the row, provider errors are stored and passed on as in
-earlier releases: values thrown to callers and the SDK, stage and step error
-columns, events, outbox payloads, workflow logs and console reads. The
+the request. Provider errors can still appear in values thrown to callers and
+the SDK, stage and step error columns, events, outbox payloads, workflow
+logs and console reads. The
 engine's own console lines print provider error text only with both trace
 flags. Provider warnings reach the SDK, step callbacks and `rawResult`
 unchanged, and the SDK prints them as process warnings unless you set
@@ -186,13 +186,13 @@ read, batch `getResults()` and `recordResults()`, and writes in progress.
 An error part or a consumer that stops reading does not end a stream
 request. A helper write the database refuses reaches `onLogError`.
 `ctx.aiLogger.flush(options)` returns the configured logger's own
-`flush` result, as in earlier releases, once the run's write fence has
+`flush` result once the run's write fence has
 handed on the direct writes it holds (waiting within the same bound), plus
 the direct writes the fence still holds or refused. With a logger that has
 no `flush`, it returns counts for the direct writes made through
 `ctx.aiLogger`; `ctx.ai.flush()` covers the stage helper's own. A
 caller that awaits a `ctx.aiLogger` write gets a rejection with a safe
-message; an ignored one is handled, and the Prisma logger logs a warning. `getResults` records a batch before it returns, as before, and
+message; an ignored one is handled, and the Prisma logger logs a warning. `getResults` records a batch before it returns and
 rejects if that write fails; `recordResults` retries it.
 
 Stage helpers do not wait for their accounting writes, so stage outcomes,

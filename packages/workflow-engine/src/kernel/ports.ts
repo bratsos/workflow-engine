@@ -33,6 +33,7 @@ import type {
   JobAckFence,
   JobAckOutcome,
   JobQueueStats,
+  JobReadOptions,
   JobRecord,
   PersistenceCore,
 } from "../persistence/interface";
@@ -64,6 +65,7 @@ export type {
   JobAckOutcome,
   JobQueueFairness,
   JobQueueStats,
+  JobReadOptions,
   JobRecord,
   OutboxRecord,
   ServedDefinition,
@@ -193,6 +195,17 @@ export interface StepLedger {
    */
   listPendingWaits?(stageRecordId: string): Promise<StepRecord[]>;
   clear(stageRecordId: string): Promise<void>;
+  /**
+   * Optional age-retention path. Release the signal wake keys before deleting
+   * the rows that identify them. The caller separately clears spill prefixes.
+   * Return false without changes to request the ordinary list/clear path.
+   */
+  clearForAgePurge?(
+    stageRecordIds: readonly string[],
+    releaseSignals: (
+      signals: readonly Pick<StepRecord, "stageRecordId" | "stepId">[],
+    ) => Promise<void>,
+  ): Promise<boolean>;
   /** Delete externally owned steps. A shared reference ledger defers to persistence. */
   deleteForPurge?(
     stageRecordId: string,
@@ -301,12 +314,16 @@ export interface TransactionReadPort<T extends object> {
 
 /** Large payload storage. */
 export interface BlobStore {
+  /** Optional batch read. Return found values keyed by their exact keys, in any order. */
+  getMany?(keys: readonly string[]): Promise<Map<string, unknown>>;
   put(key: string, data: unknown): Promise<void>;
   get(key: string): Promise<unknown>;
   has(key: string): Promise<boolean>;
   delete(key: string): Promise<void>;
   /** Atomically delete and report whether this call removed a blob. */
   deleteForPurge?(key: string): Promise<boolean>;
+  /** Optional exact-key batch delete. Count only rows actually removed. */
+  deleteManyForPurge?(keys: readonly string[]): Promise<number>;
   list(prefix: string): Promise<string[]>;
 }
 
@@ -468,7 +485,7 @@ export interface JobTransport {
    */
   getJobsByWorkflowRun(
     workflowRunId: string,
-    options?: { includePayload?: boolean },
+    options?: JobReadOptions,
   ): Promise<JobRecord[]>;
 
   /** Refresh a running job's lease without changing status. */

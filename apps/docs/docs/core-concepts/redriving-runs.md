@@ -82,8 +82,6 @@ enqueued again.
 
 ## The failed attempt is preserved
 
-`run.rerunFrom` used to delete the failed stage row and everything after
-it, which destroyed the evidence of the failure you were retrying.
 `run.redrive` archives every stage record it supersedes — reopened or
 removed — as a stage-scoped annotation first, in the same transaction:
 
@@ -154,7 +152,9 @@ second signal that completes a replacement row with the same timestamp,
 creation time, position and attempt as the earlier one can replay the earlier
 wake and leave the stage `SUSPENDED` until its next poll finds it.
 
-The deleted records' signal wake keys are released in the redrive's transaction, and the run update is fenced on the version whose status the redrive checked, so a run cancelled or redriven meanwhile is refused (`run.rerunFrom` included). Blob cleanup of deleted records runs after the commit and keeps every key an `outputData` points at, the deleted records' and the current records' (read after each stage prefix is listed): a new attempt that completed before the cleanup reached its stage keeps its output, and a caller who rolls back the redrive's transaction keeps the restored records' output. Limits, all also on main: if a deleted record's post-commit ledger clear fails, dispatch rejects after the commit and nothing names that record again, so its external ledger rows and spilled step results stay (the step ledger's own spill cleanup ignores delete errors); output a new attempt writes to a listed key between the listing and that read, keys a stage wrote itself through `ctx.storage`, and a restored record's own storage after a caller rollback can be deleted; the step ledger of a record a caller's rolled-back transaction restores has already been cleared, since the kernel cannot see when a caller's transaction commits; on SQLite, a redrive dispatched on a caller's transaction with Prisma-backed blob or ledger ports on the same database waits in its post-commit step for that transaction's own write lock until the transaction times out.
+The deleted records' signal wake keys are released in the redrive's transaction, and the run update is fenced on the version whose status the redrive checked, so a run cancelled or redriven meanwhile is refused. Blob cleanup of deleted records runs after the commit and keeps every key an `outputData` points at, the deleted records' and the current records' (read after each stage prefix is listed): a new attempt that completed before the cleanup reached its stage keeps its output, and a caller who rolls back the redrive's transaction keeps the restored records' output.
+
+If a deleted record's post-commit ledger clear fails, dispatch rejects after the commit and nothing names that record again, so its external ledger rows and spilled step results stay (the step ledger's own spill cleanup ignores delete errors); output a new attempt writes to a listed key between the listing and that read, keys a stage wrote itself through `ctx.storage`, and a restored record's own storage after a caller rollback can be deleted; the step ledger of a record a caller's rolled-back transaction restores has already been cleared, since the kernel cannot see when a caller's transaction commits; on SQLite, a redrive dispatched on a caller's transaction with Prisma-backed blob or ledger ports on the same database waits in its post-commit step for that transaction's own write lock until the transaction times out.
 
 ### What the redrive abandons
 
@@ -204,27 +204,3 @@ await kernel.dispatch({
   `run.listVersions`).
 - an explicit version string: re-pin to that version, which must already be
   registered for this workflow.
-
-## `run.rerunFrom` is deprecated
-
-`run.rerunFrom` still works and its result shape is unchanged — including
-`deletedStages`, which now reports the stages that were *superseded and
-archived*. It delegates to `run.redrive` with
-`from: { kind: "stage", stageId }`, so it inherits the preserved attempt and
-the redrive count. The one thing it does not inherit is `run.redrive`'s
-wider input: it still refuses a `CANCELLED` run, and it cannot change the
-definition version.
-
-Migrating is a one-line change:
-
-```ts
-// before
-await kernel.dispatch({ type: "run.rerunFrom", workflowRunId, fromStageId });
-
-// after
-await kernel.dispatch({
-  type: "run.redrive",
-  workflowRunId,
-  from: { kind: "stage", stageId: fromStageId },
-});
-```

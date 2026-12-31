@@ -6,7 +6,7 @@
  * leaves the queue row — or a real queue's message — carrying only a key.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { JobTransport } from "../../kernel/ports.js";
 import { createSpillingJobTransport, isSpillRef } from "../../kernel/spill.js";
 import { InMemoryBlobStore } from "../../kernel/testing/in-memory-blob-store.js";
@@ -27,6 +27,45 @@ function setup(thresholdBytes = 1000) {
 }
 
 describe("payload spill: job transport", () => {
+  it("batches spilled reads, skips metadata reads and deletes exact keys with one list", async () => {
+    const queue = new InMemoryJobQueue("worker");
+    const storage = new InMemoryBlobStore();
+    const get = storage.get.bind(storage);
+    const getMany = vi.fn(async (keys: readonly string[]) => {
+      const values = new Map<string, unknown>();
+      for (const key of [...keys].reverse()) values.set(key, await get(key));
+      return values;
+    });
+    const blobStore = Object.assign(storage, { getMany });
+    const transport = createSpillingJobTransport(queue, {
+      blobStore,
+      thresholdBytes: 32,
+    });
+    const rows = ["a", "a.json.b", "b"].map((stageId) => ({
+      workflowRunId: "run",
+      workflowId: "wf",
+      stageId,
+      payload: { body: stageId.repeat(50) },
+    }));
+    await transport.enqueueParallel(rows);
+    const singles = vi.spyOn(blobStore, "get");
+    await transport.getJobsByWorkflowRun("run", { includePayload: false });
+    expect(getMany).not.toHaveBeenCalled();
+    const jobs = await transport.getJobsByWorkflowRun("run");
+    expect(jobs.map((job) => job.payload)).toEqual(
+      rows.map((row) => row.payload),
+    );
+    expect(getMany).toHaveBeenCalledTimes(1);
+    expect(singles).not.toHaveBeenCalled();
+
+    const list = vi.spyOn(blobStore, "list");
+    await transport.deleteByRunAndStages("run", ["a", "b"]);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(await transport.getJobsByWorkflowRun("run")).toMatchObject([
+      rows[1]!,
+    ]);
+  });
+
   it("a large payload is a reference in the queue row and the whole payload on dequeue", async () => {
     const { queue, transport } = setup();
     const payload = { config: { blob: "q".repeat(5000) } };

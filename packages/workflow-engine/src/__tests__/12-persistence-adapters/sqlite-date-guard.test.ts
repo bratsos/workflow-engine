@@ -407,7 +407,6 @@ const SYNC_QUEUE = [
   "fenceWhere",
   "getWorkerId",
   "servesParams",
-  "servesPayload",
   "sqliteClaimResult",
   "sqliteClaimTimestamps",
   "transactionReads",

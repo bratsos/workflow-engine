@@ -92,12 +92,11 @@ The Prisma adapter uses `INSERT ... ON CONFLICT DO NOTHING`, then reads the stor
 
 At `REPEATABLE READ` or `SERIALIZABLE`, a concurrent winner may be outside the transaction's snapshot, or the insert may raise SQLSTATE `40001` / Prisma `P2034`. The adapter throws `DefinitionRegistrationRetryableError` (`code: "DEFINITION_REGISTRATION_RETRY"`, `retryable: true`) for those failures or when the follow-up read finds no row. Import it from `@bratsos/workflow-engine`. Catch it **outside the caller transaction**, let that transaction roll back, and retry the **whole caller transaction** with a fresh snapshot. The transaction may already be aborted; retrying only registration inside it cannot recover it.
 
-## Rolling deploys are safe by construction
+## Routing work during a rolling deploy
 
 `run.claimPending` filters on the version. A host claims a pending run only
-when its own build presents that run's `(workflowId, version)` pair. Runs
-created before you migrated carry `definitionVersion = null` and stay
-claimable by everyone.
+when its build presents the run's `(workflowId, version)` pair. For an
+unpinned run (`definitionVersion = null`), the workflow ID still has to match.
 
 This needs a registry that can enumerate itself:
 
@@ -112,11 +111,15 @@ const kernel = createKernel({
 
 `createWorkflowRegistry` implements `listWorkflows()`, which is what turns
 filtering on. A hand-written `{ getWorkflow }` registry cannot enumerate, so
-claiming stays unfiltered — exactly the pre-1.0 behaviour. You can also pass
-the predicate explicitly per dispatch:
+claiming stays unfiltered. For a custom host, pass the definitions it
+serves explicitly per dispatch.
 
 ```ts
-await kernel.dispatch({ type: "run.claimPending", workerId, serves: "all" });
+await kernel.dispatch({
+  type: "run.claimPending",
+  workerId,
+  serves: [{ workflowId: invoiceWorkflow.id, version: invoiceWorkflow.definitionVersion }],
+});
 ```
 
 During a rolling deploy the result is: old hosts finish their own work, new
@@ -139,7 +142,7 @@ For a run that was already `RUNNING` when the deploy landed, the same rule
 applies at execution time. `job.execute` returns
 `{ ghost: true, ghostReason: "version" }` rather than running the wrong
 shape — the job is re-delivered for a host that can serve it, and the run is
-**not** failed. When `defer` refunds the attempt, a matching worker can reuse the same job ID and attempt. The kernel releases the idempotency key on refusal. [Custom adapters](../persistence/custom-adapters.md) can use `canReplay` to recover refusals cached by older builds.
+**not** failed. When `defer` refunds the attempt, a matching worker can reuse the same job ID and attempt. The kernel releases the idempotency key on refusal. [Custom adapters](../persistence/custom-adapters.md) can use `canReplay` to recover cached refusals.
 
 `run.transition` and `stage.pollSuspended` leave such a run
 untouched for the same reason, and so does `run.reapStuck`: a run nobody on
@@ -168,22 +171,27 @@ Each entry reports:
 
 | Field | Meaning |
 | --- | --- |
-| `definitionVersion` | the version, or `null` for runs created before you migrated |
+| `definitionVersion` | the version, or `null` for unpinned runs |
 | `counts` | run count per status |
 | `total` / `active` | all runs / runs still needing a host (PENDING + RUNNING + SUSPENDED) |
 | `drained` | `active === 0` — safe to retire the build that serves this version |
 | `servedHere` | whether *this* process presents this version |
-| `oldestCreatedAt` | age of the oldest run at this version |
+| `oldestCreatedAt` | creation time of the oldest run at this version |
 
-`unservedHere` is the list to act on: versions with live runs that this
-process cannot serve. Either a peer on the old build is still finishing them
-— check again shortly — or nothing serves them and you should move them
-forward with `run.redrive`.
+`unservedHere` lists versions with live runs that this process cannot
+serve. Check whether a peer serves each version. If none does, restore a
+worker with the matching definition to let those runs finish.
 
-`supported: false` means the database has not been migrated; `versions` is
-then empty rather than misleading.
+When versioning is unavailable, the command returns `supported: false`
+and an empty `versions` list.
 
 ## Moving a stranded run forward
+
+`run.redrive` requires a `COMPLETED`, `FAILED` or `CANCELLED` run. If
+you cannot restore a matching worker and choose to stop an active run,
+review the effects of cancellation, including any provider batches, before
+dispatching `run.cancel`. Once the run is terminal, choose a compatible
+resume point on the new definition.
 
 ```ts
 await kernel.dispatch({
@@ -199,117 +207,22 @@ or an explicit version that has already been registered for the workflow.
 See [Retry, restart and rerun](./redriving-runs.md) for the full
 `run.redrive` contract.
 
-## Migrating an existing database
+## Storage and routing
 
-Definition versioning adds two columns and one table. **A database that has
-not been migrated keeps working** — runs are unpinned, claiming is
-unfiltered, and `run.listVersions` reports `supported: false`.
+The [Prisma schema](../persistence/prisma-setup.md) stores the run's
+`definitionVersion` and `redriveCount` on `workflow_runs`. A snapshot is
+keyed by `(workflowId, version)` on `workflow_definitions`. The primary key
+also serves lookups by workflow alone. Avoid a duplicate index on that column.
 
-The Prisma adapter establishes that in two steps, and it is worth knowing
-which is which. First it reads the *generated client*: no `workflowDefinition`
-delegate means no versioning, full stop. That check alone is not enough,
-because `prisma generate` runs before `migrate deploy` — on your first
-migration, and on any rolling deploy that ships code ahead of its migration
-— and a regenerated client against an unmigrated database would advertise
-columns the database does not have. So the adapter also asks the database
-once, lazily, the first time a versioning-sensitive path runs, and turns
-versioning off if the schema is not there yet. That question is a catalogue
-read (`to_regclass` / `pragma_table_info`), never a query against your
-tables, so it cannot fail and therefore cannot abort a transaction you are
-running the kernel inside.
+The Prisma adapter checks for a `workflowDefinition` delegate and lazily
+probes the database catalogue. Without versioning support, runs are unpinned,
+claiming is unfiltered and `run.listVersions` reports `supported: false`.
+An explicit `definitionVersioning` setting skips the checks. Only set it to
+`true` when the backing schema supports pinning and the adapter cannot
+detect it through your wrapper.
 
-If you would rather not have the probe at all, answer it yourself:
-
-```ts
-createPrismaWorkflowPersistence(prisma, { definitionVersioning: false })
-```
-
-An explicit `definitionVersioning` skips both checks — `false` for a client
-whose schema carries the models against a database you deliberately leave
-unmigrated, `true` for a client whose model surface the structural check
-cannot see (a hand-written wrapper or proxy).
-
-Still, prefer migrating before you deploy the code that uses it. The probe
-makes the unmigrated state survivable, not desirable: until the migration
-lands, nothing is pinned, so a rolling deploy in that window has no version
-filtering to protect it.
-
-Add to your `schema.prisma`:
-
-```prisma
-model WorkflowRun {
-  // ... existing fields ...
-  definitionVersion String?
-  redriveCount      Int     @default(0)
-
-  @@index([definitionVersion])
-  @@index([status, workflowId, definitionVersion])
-}
-
-model WorkflowDefinition {
-  workflowId    String
-  version       String
-  createdAt     DateTime @default(now())
-  snapshot      Json
-  structureHash String
-
-  @@id([workflowId, version])
-  @@map("workflow_definitions")
-}
-```
-
-(No `@@index([workflowId])`: the compound primary key already leads with
-that column, so a lookup by workflow alone plans identically either way.)
-
-Then:
-
-```bash
-npx prisma migrate dev --name workflow-engine-definition-versioning
-npx prisma generate
-```
-
-(On Prisma 8, add the `WorkflowDefinition` model and the two `WorkflowRun` fields from the package's `contract.prisma` instead, then `npx prisma contract emit` and `npx prisma db update`.)
-
-The equivalent SQL, if you manage migrations by hand:
-
-```sql
-ALTER TABLE "workflow_runs" ADD COLUMN "definitionVersion" TEXT;
-ALTER TABLE "workflow_runs" ADD COLUMN "redriveCount" INTEGER NOT NULL DEFAULT 0;
-CREATE INDEX "workflow_runs_definitionVersion_idx"
-  ON "workflow_runs" ("definitionVersion");
-CREATE INDEX "workflow_runs_status_workflowId_definitionVersion_idx"
-  ON "workflow_runs" ("status", "workflowId", "definitionVersion");
-
-CREATE TABLE "workflow_definitions" (
-  "workflowId"    TEXT NOT NULL,
-  "version"       TEXT NOT NULL,
-  "createdAt"     TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  "snapshot"      JSONB NOT NULL,
-  "structureHash" TEXT NOT NULL,
-  CONSTRAINT "workflow_definitions_pkey" PRIMARY KEY ("workflowId", "version")
-);
-```
-
-Both changes are additive: `definitionVersion` is nullable and
-`redriveCount` has a default, so no backfill is needed and existing rows
-keep working. Runs that predate the migration stay unpinned for the rest of
-their lives; every run created after it is pinned.
-
-### What changes on the day you migrate
-
-- **Every new run is pinned.** If your fleet is homogeneous this is
-  invisible — every host presents the same version.
-- **Claiming is filtered** once you wire `createWorkflowRegistry` (or
-  anything else with `listWorkflows`). Until then, nothing changes.
-- **A run whose workflow this host does not have is no longer failed at
-  claim time.** Previously `run.claimPending` adopted it and marked it
-  `FAILED` with `WORKFLOW_NOT_FOUND`; with an enumerating registry the
-  claim query does not return it at all, so it is left `PENDING` for a host
-  that has the workflow, and reported by `run.listVersions`. That holds for
-  the pre-migration population too: an unpinned run is claimable by any
-  host whose registry has its workflow, and by no other. The old behaviour
-  is still what you get from a non-enumerating registry, or with
-  `serves: "all"`.
+- **Pending runs** stay pending if this host does not serve them. Use
+  `run.listVersions` to find work that needs another build.
 - **Jobs are filtered the same way.** The job dequeue narrows on the run's
   version as well, so a host does not claim a job it would only hand back.
   When one slips through anyway — a push transport that cannot select, or a
@@ -322,22 +235,16 @@ their lives; every run created after it is pinned.
 
 ### Opting out
 
-There is no global "off" switch for pinning, because there is nothing to
-switch off: pinning is only ever as strict as the versions actually
-recorded. If you do not migrate the schema, runs are never pinned.
-
-What you can turn off is the *filtering*. Pass `serves: "all"` and claiming,
-polling and dequeuing all go back to the pre-1.0, version-blind behaviour.
-Both shipped hosts take it as configuration:
+Use `serves: "all"` only when every host can serve all workflows and
+versions in the queue. It disables filtering during claiming, polling and
+dequeuing. It leaves the recorded pins intact.
 
 ```ts
 const host = createNodeHost({ kernel, jobTransport, workerId, serves: "all" });
 ```
 
 `runMaintenanceTick` takes the same option for a hand-rolled host, and
-`run.claimPending` / `stage.pollSuspended` take it per dispatch. Use it when
-your fleet is homogeneous by construction and you would rather one build
-picked up everything than have work wait for the build that pins it.
+`run.claimPending` / `stage.pollSuspended` take it per dispatch.
 
 ## Checking a change before you ship it
 

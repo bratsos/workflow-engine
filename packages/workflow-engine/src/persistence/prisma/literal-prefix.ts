@@ -11,9 +11,10 @@ type PrefixClient = Pick<
 
 /**
  * A bound LIKE pattern with one explicit escape character on both databases.
- * SQLite's `LIKE` is ASCII case-insensitive and does not use the btree index:
- * `list("Case/")` also returns `case/2`, and an annotation `keyPrefix` matches
- * the same way. Keep keys lowercase (the engine's convention) there.
+ * SQLite's default LIKE is ASCII case-insensitive, so an ordered binary
+ * key index cannot serve its range. A NOCASE index can. Keep the escaped
+ * pattern as a single bound value to allow SQLite's LIKE optimization.
+ * `list("Case/")` also returns `case/2`; purge rechecks exact prefixes.
  */
 export function literalPrefixQuery<T>(
   prisma: PrefixClient,

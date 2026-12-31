@@ -112,6 +112,30 @@ describe(`I want the Prisma ${major} SQLite adapters to conform against a real f
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
+  it("uses composite indexes for run and stage relations without duplicate prefix indexes", async () => {
+    // Contract text alone misses indexes generated implicitly for relations.
+    const indexes = await rawFor(prisma, { tbl: "text", cols: "text" })
+      .$queryRaw`
+      SELECT t.name AS tbl, (
+        SELECT group_concat(name, ',')
+        FROM (SELECT name FROM pragma_index_info(i.name) ORDER BY seqno)
+      ) AS cols
+      FROM sqlite_master t
+      JOIN pragma_index_list(t.name) i
+      WHERE t.type = 'table' AND t.name IN (
+        'workflow_stages', 'workflow_steps', 'workflow_logs', 'workflow_annotations'
+      )`;
+    for (const [tbl, cols] of Object.entries({
+      workflow_stages: "workflowRunId,stageId",
+      workflow_steps: "stageRecordId,seq",
+      workflow_logs: "workflowRunId,createdAt,id",
+      workflow_annotations: "workflowRunId,createdAt,id",
+    })) {
+      expect(indexes).toContainEqual({ tbl, cols });
+      expect(indexes).not.toContainEqual({ tbl, cols: cols.split(",")[0] });
+    }
+  });
+
   persistenceConformanceSuite(
     `PrismaWorkflowPersistence (SQLite ${major})`,
     () =>
@@ -134,6 +158,45 @@ describe(`I want the Prisma ${major} SQLite adapters to conform against a real f
       ),
     api,
   );
+
+  it("finds a served job behind more than 100 higher priority pinned jobs", async () => {
+    await resetAll();
+    const queue = createPrismaJobQueue(prisma, { databaseType: "sqlite" });
+    const jobs = Array.from({ length: 1_005 }, (_, i) => ({
+      workflowRunId: "deep-run",
+      workflowId: "wf",
+      stageId: String(i),
+      definitionVersion: "other",
+      priority: 10,
+    }));
+    const ids = await queue.enqueueParallel([
+      ...jobs,
+      {
+        ...jobs[0]!,
+        stageId: "mine",
+        definitionVersion: "current",
+        priority: 1,
+        payload: { nested: { n: 1 } },
+        leaseTimeoutMs: 4_000,
+      },
+    ]);
+    const claim = await queue.dequeue({
+      serves: [{ workflowId: "wf", version: "current" }],
+    });
+    expect(claim).toMatchObject({
+      jobId: ids.at(-1),
+      stageId: "mine",
+      attempt: 1,
+      payload: { nested: { n: 1 } },
+      leaseMs: 4_000,
+    });
+    await queue.complete(claim!.jobId, claim!);
+    expect(
+      await queue.dequeue({
+        serves: [{ workflowId: "wf", version: "current" }],
+      }),
+    ).toBeNull();
+  });
 
   aiCallLoggerConformanceSuite(
     `PrismaAICallLogger (SQLite ${major})`,

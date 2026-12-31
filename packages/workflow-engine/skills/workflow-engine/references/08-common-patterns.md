@@ -81,7 +81,8 @@ When a worker crashes, its job leases become stale. The `lease.reapStale` comman
 ```typescript
 await kernel.dispatch({
   type: "lease.reapStale",
-  staleThresholdMs: 60_000, // Release jobs locked > 60s
+  staleThresholdMs: 300_000,    // Allow several 60-second heartbeats
+  absoluteTimeoutMs: 3_600_000, // One-hour fallback for jobs without a deadline
 });
 ```
 
@@ -129,11 +130,6 @@ const { supersededStages, redriveCount } = await kernel.dispatch({
 // The run keeps its id; `workflow_runs.redriveCount` increments and never resets.
 ```
 
-`run.rerunFrom` is deprecated. It still works and its result shape is
-unchanged (`deletedStages` now reports the superseded stages), and it now
-delegates to `run.redrive` (same reopen-in-place, same archive), but it
-cannot change the definition version and it still refuses a `CANCELLED` run.
-
 ## Run Retention
 
 Nothing deletes a terminal run on its own. `run.purge` (`{ olderThan,
@@ -160,10 +156,7 @@ returning `outcome: "incomplete"` with a `reason` rather than throwing.
 
 ## Enqueue from SQL
 
-`sql/enqueue.sql` (shipped in the package, applied by your own migration
-after the engine's tables exist) defines `workflow_engine_enqueue(...)`, so a
-trigger or a non-TypeScript service creates a run inside its own
-transaction:
+Apply `sql/enqueue.sql` after creating the PostgreSQL tables. A trigger or another service can then call `workflow_engine_enqueue(...)` inside its own transaction. In a PL/pgSQL function, use `PERFORM` when the caller can discard the result.
 
 ```sql
 PERFORM workflow_engine_enqueue(
@@ -189,14 +182,16 @@ const metricsPlugin = definePlugin({
   id: "metrics",
   name: "Metrics",
   on: ["workflow:completed", "stage:retrying", "stage:failed"],
-  async handle(event) {
+  async handle(event, delivery) {
+    // Use this ID as a durable deduplication key at the destination.
+    const eventId = delivery?.eventId;
     switch (event.type) {
       case "workflow:completed":
-        return recordMetric("workflow_completed", { workflowId: event.workflowId });
+        return recordMetricOnce(eventId, "workflow_completed", { workflowRunId: event.workflowRunId });
       case "stage:retrying":
-        return recordMetric("stage_retry", { stageId: event.stageId, attempt: event.attempt });
+        return recordMetricOnce(eventId, "stage_retry", { stageId: event.stageId, attempt: event.attempt });
       case "stage:failed":
-        return alertOnFailure(event);
+        return alertOnFailureOnce(eventId, event);
     }
   },
 });
@@ -208,29 +203,13 @@ const eventSink = createPluginRunner({ plugins: [metricsPlugin] });
 
 ## Multi-Worker Coordination
 
-Multiple workers can process jobs from the same queue safely:
+A PostgreSQL worker claims eligible runs with `FOR UPDATE SKIP LOCKED`. Job claims are atomic, but a worker can stop after an external side effect and before acknowledging the job. A stale lease allows another worker to retry. Use stable effect keys, heartbeat long-running jobs and pass the claim fence when acknowledging.
 
-- **Run claiming** uses `FOR UPDATE SKIP LOCKED` in PostgreSQL -- no duplicate claims
-- **Job dequeuing** uses atomic `UPDATE ... WHERE status = 'PENDING'` -- no duplicate execution
-- **Stale lease recovery** releases jobs from crashed workers
-
-```typescript
-// Worker 1 and Worker 2 can run simultaneously
-const host1 = createNodeHost({ kernel, jobTransport, workerId: "worker-1" });
-const host2 = createNodeHost({ kernel, jobTransport, workerId: "worker-2" });
-```
+Give each worker a distinct `workerId` and its own transport instance. Within that worker, pass the same transport to the kernel and host. Workers share the backing queue. See [runtime setup](03-runtime-setup.md).
 
 ## Optimistic Concurrency
 
-The persistence layer uses version fields on records to detect concurrent modifications:
-
-```typescript
-// If two workers try to update the same run simultaneously,
-// one will get a StaleVersionError and retry
-import { StaleVersionError } from "@bratsos/workflow-engine";
-```
-
-`version` increments on every update, whether or not the caller passes `expectedVersion` — don't compute an expected next version from your own arithmetic; re-read the persisted record instead.
+Pass the version you read as `expectedVersion` on a conditional update. A concurrent change can raise `StaleVersionError`. Reload and recheck eligibility before retrying. When the transaction itself fails, roll it back and retry the whole operation within a bounded budget. `updateRun` and `updateStage` return `void`. Read the current record before another conditional update. Unconditional updates can also advance `version`.
 
 ## Document Processing Pipeline
 
@@ -281,7 +260,7 @@ async execute(ctx) {
 A stage attempt that throws is either retried or terminal, depending on the job's attempt budget (the transport's `maxAttempts`, default 3 — the `maxRetries` field of the config presets is *not* read by the kernel):
 
 - **Attempts left** (and the error is not deterministic, e.g. not a Zod input failure or a `DuplicateStepKeyError`): the kernel records the stage as `PENDING` with the error on `errorMessage`, keeps its step-ledger rows for the replay (completed steps are answered from the ledger; a `run` step or map item that ended `failed` is re-opened and runs again, keeping its `attempt` count), emits **`stage:retrying`** (`{ workflowRunId, stageId, stageName, attempt, maxAttempts, error }`) and returns `willRetry: true`; the host calls `jobTransport.fail(jobId, error, true)`, which **must** put the job back in the queue with backoff (the Prisma and in-memory queues do). A push transport whose `fail()` cannot re-enqueue reads `willRetry` / `retryDelayMs` off the host's job result and retries the message itself — acknowledging it without a retry leaves the run `RUNNING` until `run.reapStuck` heals it. The run stays `RUNNING` — `run.transition` treats a `PENDING` stage as active. A suspended stage that throws while `stage.pollSuspended` replays it is retried under the same rule, spending the attempts its `SUSPENDED` job row has left: the stage stays `SUSPENDED` with the error on `errorMessage`, `attempt` is incremented, `stage:retrying` is emitted and the next poll replays it after the backoff.
-- **No attempts left**: the stage is `FAILED` (a job the queue then delivers again, after a lost acknowledgement or lease, ends with the stored error and `willRetry: false` without running any step or writing a stage event), **`stage:failed`** is emitted, and the host dispatches `run.transition` immediately (in the same `job.execute` completion, since v0.11), so the run fails with the real stage error right away rather than waiting for a later orchestration tick or `run.reapStuck` to notice. Both hosts behave the same; the serverless host does this inside `handleJob`. A stage that fails terminally from the poll path (a replay inside `stage.pollSuspended` that threw with no attempts left, a `checkCompletion` error, a wait past its deadline) fails the run the same way and finalises its `job_queue` row. A failed job settlement leaves a durable `nextPollAt` marker on the terminal stage. The next `stage.pollSuspended` retries settlement without executing the stage again, even after a process restart; the marker is cleared after acknowledgement.
+- **No attempts left**: the stage is `FAILED` (a job the queue then delivers again, after a lost acknowledgement or lease, ends with the stored error and `willRetry: false` without running any step or writing a stage event), **`stage:failed`** is emitted, and the host dispatches `run.transition` immediately, so the run fails with the real stage error right away rather than waiting for a later orchestration tick or `run.reapStuck` to notice. Both hosts behave the same; the serverless host does this inside `handleJob`. A stage that fails terminally from the poll path (a replay inside `stage.pollSuspended` that threw with no attempts left, a `checkCompletion` error, a wait past its deadline) fails the run the same way and finalises its `job_queue` row. A failed job settlement leaves a durable `nextPollAt` marker on the terminal stage. The next `stage.pollSuspended` retries settlement without executing the stage again, even after a process restart; the marker is cleared after acknowledgement.
 
 `stage:failed` therefore means the stage row is `FAILED`; a consumer that mirrors engine events into its own log sees one `stage:retrying` per retried attempt, not a failure the run never had.
 
@@ -291,18 +270,15 @@ The engine has several built-in reliability mechanisms:
 
 ### Idempotent Stage Creation
 
-Both `run.claimPending` and `run.transition` use `upsertStage` instead of `createStage` when creating stage records. This means:
-- If orphaned stages exist from a previous failed attempt, they're harmlessly overwritten
-- Only stages with status `PENDING` get jobs enqueued (stages already `RUNNING`/`COMPLETED`/`SUSPENDED` are skipped)
-- Prevents P2002 unique constraint violations that could otherwise cause infinite retry loops
+`run.claimPending` and `run.transition` prepare parallel groups through optional `insertPendingStages` or individual `upsertStage` calls. Keep the unique key on `(workflowRunId, stageId)`. Preserve existing stage rows, including completed attempts. Enqueue only `PENDING` stages after the run transaction commits. The queue replaces jobs by that same pair.
 
 ### Per-Run Error Isolation
 
-If claiming a specific run fails (e.g., workflow not found, database error), that run is marked `FAILED` with error code `CLAIM_FAILED` and processing continues to the next run. One bad run never blocks the entire claim batch. With a registry built by `createWorkflowRegistry`, a run whose workflow this build does not hold is never claimed in the first place (the `serves` filter leaves it `PENDING` for a host that has it); only a hand-written `{ getWorkflow }` registry, or `serves: "all"`, still adopts it and fails it with `WORKFLOW_NOT_FOUND`.
+An enumerating registry lets the database skip workflows this host does not serve. Without a filter, a missing workflow fails the claimed run with `WORKFLOW_NOT_FOUND`. For other preparation failures the kernel tries to record `CLAIM_FAILED` and continue. A database error can still abort the whole transaction. A post-commit enqueue failure leaves recovery to `run.reapStuck`.
 
 ### Ghost Job Guard
 
-`job.execute` verifies the run is in `RUNNING` status both before and after executing the stage. A job for a run that is not `RUNNING` comes back with `outcome: "failed"`, `ghost: true` and a `ghostReason`: `"orphan"` (the run is terminal — the hosts fail the job without retry), `"race"` (the run is still `PENDING`, its claim had not committed — re-delivered while the attempt budget lasts) or `"version"` (the run is pinned to a definition version this build does not serve — deferred for a host that serves it, no attempt spent). This prevents ghost jobs from rolled-back transactions or concurrent cancellations from resurrecting invalid state.
+`job.execute` verifies the run is in `RUNNING` status both before and after executing the stage. A job for a run that is not `RUNNING` comes back with `outcome: "failed"`, `ghost: true` and a `ghostReason`: `"orphan"` (the run is terminal — the hosts fail the job without retry), `"race"` (the run is still `PENDING`, its claim had not committed — re-delivered while the attempt budget lasts) or `"version"` (the run is pinned to a definition version this build does not serve — deferred for a host that serves it, with no attempt spent if the transport supports `defer`). This prevents ghost jobs from rolled-back transactions or concurrent cancellations from resurrecting invalid state.
 
 ### Orchestration Tick Isolation
 
@@ -310,7 +286,7 @@ Each step of the orchestration tick (claim pending, poll suspended, reap stale, 
 
 ### Suspended-Stage Claims (Multiple Orchestrators)
 
-Any number of processes may run the orchestration tick against the same database. `stage.pollSuspended` claims each suspended stage before working on it: a version-guarded `updateStage(id, { nextPollAt: now + lease, expectedVersion })` outside the per-stage transaction, where the lease is `max(pollInterval, 60s)` bounded by `maxWaitUntil`. A poller whose claim fails (`StaleVersionError`) skips the stage — the body of a durable stage, or `checkCompletion`, runs once per poll across all processes. Every outcome then writes `nextPollAt` explicitly (re-suspend, `now + pollInterval` when not ready, `null` on completion/failure/cancel, back to `now` when the run-level claim was lost), so the lease only matters when a process dies mid-replay: that stage is polled again once the lease elapses. A legacy `checkCompletion` whose answer the engine cannot persist (a commit or blob error) is retried under the replay's rule: the attempts its `SUSPENDED` job row has left, `attempt` bumped, the error on `errorMessage`, `stage:retrying` emitted and the claim written back as a `2^attempt` second backoff, with the streak ended by a poll that persists. With no attempts left, or on a deterministic error, the stage and the run fail with the store's error; a store that also fails the retry write rejects the dispatch. A throw from `checkCompletion` itself fails the stage and the run on that poll. A poller that comes back to a run another process has since finished leaves the stage row alone; only a run that is `CANCELLED` cancels the stage.
+Any number of processes may run the orchestration tick against the same database. `stage.pollSuspended` claims each suspended stage before working on it: a version-guarded `updateStage(id, { nextPollAt: now + lease, expectedVersion })` outside the per-stage transaction, where the lease is `max(pollInterval, 60s)` bounded by `maxWaitUntil`. A poller whose claim fails (`StaleVersionError`) skips the stage — the body of a durable stage, or `checkCompletion`, runs once per poll across all processes. Every outcome then writes `nextPollAt` explicitly (re-suspend, `now + pollInterval` when not ready, `null` on completion/failure/cancel, back to `now` when the run-level claim was lost), so the lease only matters when a process dies mid-replay: that stage is polled again once the lease elapses. A `checkCompletion` whose answer the engine cannot persist (a commit or blob error) is retried under the replay's rule: the attempts its `SUSPENDED` job row has left, `attempt` bumped, the error on `errorMessage`, `stage:retrying` emitted and the claim written back as a `2^attempt` second backoff, with the streak ended by a poll that persists. With no attempts left, or on a deterministic error, the stage and the run fail with the store's error; a store that also fails the retry write rejects the dispatch. A throw from `checkCompletion` itself fails the stage and the run on that poll. A poller that comes back to a run another process has since finished leaves the stage row alone; only a run that is `CANCELLED` cancels the stage.
 
 The Node host additionally skips an interval firing while a tick is still in flight, so a long replay never overlaps the next tick in the same process.
 
@@ -388,4 +364,4 @@ const myStage = defineStage({
 });
 ```
 
-As of v0.11, `stageId`/`stageName` are optional on `onProgress()` — the engine auto-fills them from the current stage (as shown above). Pass them explicitly only if you need to override.
+`onProgress()` fills `stageId` and `stageName` from the current stage. Pass them explicitly only to override those values.

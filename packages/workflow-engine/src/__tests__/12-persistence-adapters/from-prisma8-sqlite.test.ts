@@ -980,6 +980,31 @@ describe.skipIf(process.env.PRISMA_MAJOR !== "8")(
       ).toEqual({ value: 2 });
     });
 
+    it("keeps projected returning batches atomic across chunks and excludes conflicts", async () => {
+      const data = Array.from({ length: 1000 }, (_, i) => run(`return-${i}`));
+      const select = { id: true };
+      await prisma.workflowRun.create({ data: data.at(-1), select });
+      await expect(
+        prisma.workflowRun.createManyAndReturn({ data, select }),
+      ).rejects.toSatisfy(isUniqueViolation);
+      expect(await prisma.workflowRun.count()).toBe(1);
+      const inserted = await prisma.workflowRun.createManyAndReturn({
+        data,
+        select,
+        skipDuplicates: true,
+      });
+      expect(inserted).toHaveLength(999);
+      expect(inserted).toContainEqual({ id: "return-998" });
+      expect(inserted).not.toContainEqual({ id: "return-999" });
+      expect(
+        await prisma.workflowRun.updateManyAndReturn({
+          where: { id: "return-999" },
+          data: { priority: 9 },
+          select,
+        }),
+      ).toEqual([{ id: "return-999" }]);
+    });
+
     it("stays within SQLite's bind limit and rolls back every chunk on a later violation", async () => {
       const data = Array.from({ length: 5000 }, (_, i) => run(`chunk-${i}`));
       await prisma.workflowRun.create({ data: run("chunk-4999") });

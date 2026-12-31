@@ -6,7 +6,7 @@
  * reads the whole value back on replay.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { defineWorkflow } from "../../core/workflow.js";
 import { SpilledPayloadUnavailableError } from "../../kernel/errors.js";
@@ -14,6 +14,7 @@ import { runBlobPrefixes } from "../../kernel/handlers/run-purge.js";
 import {
   createPayloadSpill,
   isSpillRef,
+  listStepRows,
   stepSpillPrefix,
   stepWriteSpillPrefix,
   withStepResultSpill,
@@ -43,6 +44,29 @@ const RUNNING_RUN_STEP = {
 } as const;
 
 describe("payload spill: codec", () => {
+  it("preserves custom decoders when a transaction reader is available", async () => {
+    const { persistence } = createTestHarness();
+    const blobStore = Object.assign(new InMemoryBlobStore(), {
+      transactionReads: () => ({ get: async () => "raw" }),
+    });
+    const spill = createPayloadSpill({ blobStore, thresholdBytes: 0 });
+    const ref = await spill.pack("k", "stored");
+    const reader = () => spill.transactionReads?.(persistence) ?? spill;
+    expect(await reader().unpack!(ref)).toBe("raw");
+    spill.unpack = async () => "decoded";
+    expect(await reader().unpack!(ref)).toBe("decoded");
+  });
+
+  it("keeps a case-different prefix returned by an overbroad blob listing", async () => {
+    const blobStore = new InMemoryBlobStore();
+    await blobStore.put("stage/A/key", {});
+    await blobStore.put("stage/a/key", {});
+    blobStore.list = async () => ["stage/A/key", "stage/a/key"];
+    await createPayloadSpill({ blobStore }).deleteUnder("stage/A/");
+    expect(await blobStore.has("stage/A/key")).toBe(false);
+    expect(await blobStore.has("stage/a/key")).toBe(true);
+  });
+
   it("keeps a value at or below the threshold inline", async () => {
     const blobStore = new InMemoryBlobStore();
     const spill = createPayloadSpill({ blobStore, thresholdBytes: 1000 });
@@ -123,6 +147,52 @@ describe("payload spill: codec", () => {
 });
 
 describe("payload spill: step ledger", () => {
+  it("batches selected results and still reports individual missing keys", async () => {
+    const getMany = vi.fn(async (keys: readonly string[]) => {
+      const values = new Map<string, unknown>();
+      for (const key of keys)
+        if (await store.has(key)) values.set(key, await store.get(key));
+      return values;
+    });
+    const store = new InMemoryBlobStore();
+    const spill = createPayloadSpill({
+      blobStore: Object.assign(store, { getMany }),
+      thresholdBytes: 0,
+    });
+    const ledger = withStepResultSpill(new InMemoryStepLedger(), spill);
+    for (const stepId of ["a", "b", "c"]) {
+      await ledger.claim({ ...RUNNING_RUN_STEP, stepId, result: { stepId } });
+    }
+    const selected = (row: { stepId: string }) => row.stepId !== "c";
+    const read = await listStepRows(ledger, "stage-1", selected);
+    expect(read.rows.map((row) => row.result)).toEqual([
+      { stepId: "a" },
+      { stepId: "b" },
+    ]);
+    expect(getMany).toHaveBeenCalledTimes(1);
+    expect(getMany.mock.calls[0]![0]).toHaveLength(2);
+    expect(await ledger.list("stage-1")).toHaveLength(3);
+    expect(getMany).toHaveBeenCalledTimes(2);
+    const missing = getMany.mock.calls[0]![0][0]!;
+    await store.delete(missing);
+    const partial = await listStepRows(ledger, "stage-1", selected);
+    expect(partial.rows.map((row) => row.stepId)).toEqual(["b"]);
+    expect(partial.unreadable).toMatchObject([{ stepId: "a", key: missing }]);
+    await expect(ledger.list("stage-1")).rejects.toBeInstanceOf(
+      SpilledPayloadUnavailableError,
+    );
+
+    // A decorator's reader takes precedence over the underlying batch.
+    getMany.mockClear();
+    spill.unpack = async () => "decoded";
+    expect((await ledger.list("stage-1")).map((row) => row.result)).toEqual([
+      "decoded",
+      "decoded",
+      "decoded",
+    ]);
+    expect(getMany).not.toHaveBeenCalled();
+  });
+
   it("a large result is a reference in the row and the value to the reader", async () => {
     const { blobStore, ledger, spilled } = ledgerSetup();
     await spilled.claim({ ...RUNNING_RUN_STEP });

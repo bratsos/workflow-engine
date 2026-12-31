@@ -70,7 +70,7 @@ The optional ports and settings:
 | **`spillThresholdBytes`** | `number` | Soft threshold above which a step result is written to the blob store behind a claim check (default 64 KiB); see below. |
 | **`idempotencyStaleInProgressMs`** | `number` | How long an idempotency key may sit `in_progress` before a later dispatch may reclaim it (default 10 minutes). |
 
-There is no `scheduler` port: `KernelConfig.scheduler` and `NoopScheduler` were removed in 1.0. Suspended stages are resumed by host-driven `stage.pollSuspended` polling — see [Command Dispatch](#command-dispatch) below.
+Suspended stages are resumed by host-driven `stage.pollSuspended` polling — see [Command Dispatch](#command-dispatch) below.
 
 ---
 
@@ -97,7 +97,7 @@ The key kernel commands are:
 * **`job.heartbeat`**: One beat of a host's job lease heartbeat: renews the lease and reports the run's status and whether the worker still holds the job, which is what the host aborts `ctx.abortSignal` from.
 * **`run.transition`**: Evaluates completed stage outputs and transitions the workflow run to the next execution group or completes the run.
 * **`run.cancel`**: Authority that marks a run cancelled and sets open stages to cancelled; after that commits, it purges the run's jobs from the job queue and cancels the provider batches the run created (`result.batches`, bounded to 60 seconds; see [Batch Operations](../ai/batch-operations.md#cancelling-a-run)).
-* **`run.redrive`**: Retry, restart or rerun a terminal run — `from: { kind: "lastFailure" | "start" | "stage" }` — keeping the resumed stage's step ledger and archiving every superseded attempt; optionally re-pins the run to another definition version. See [Retry, Restart and Rerun](./redriving-runs.md). `run.rerunFrom` still works but is deprecated and delegates to it.
+* **`run.redrive`**: Retry, restart or rerun a terminal run — `from: { kind: "lastFailure" | "start" | "stage" }` — keeping the resumed stage's step ledger and archiving every superseded attempt; optionally re-pins the run to another definition version. See [Retry, Restart and Rerun](./redriving-runs.md).
 * **`stage.pollSuspended`**: Replays suspended durable stages whose `nextPollAt` has passed (and runs `checkCompletion` for the internal async-batch mode).
 * **`step.signal`**: Completes a `ctx.step.waitForSignal` step with a payload and nudges its stage for replay. Idempotent: a second signal reports `alreadyCompleted: true`.
 * **`lease.reapStale`**: Recovers jobs held by crashed workers (heartbeat tier) and fails jobs past the absolute cap.
@@ -113,7 +113,7 @@ The key kernel commands are:
 
 ## Observing the engine
 
-`engine.stats` answers "is the engine keeping up?" without the engine taking a metrics dependency. It counts only active work (PENDING, RUNNING and SUSPENDED rows, plus unpublished and dead-lettered outbox events). The built-in adapters answer each figure from an index that leads with the active column, so the cost follows the amount of work in flight, not the size of the tables, when the tables were never analysed or their statistics are current: the plans are asserted on SQLite and on PostgreSQL in both states, with 500,000 published outbox events and 100,000 terminal runs, stages and jobs. Statistics that are out of date are the exception on PostgreSQL. When `ANALYZE` ran while most rows were active and the tables then grew by terminal rows without another (autovacuum off or behind, or a bulk load after the last `ANALYZE`), the planner still believes most rows are active and reads the whole table for the runs, jobs and unpublished-outbox counts: on Prisma 7 with 100,000 terminal rows per table, these counts used 1,725, 1,640 and 1,430 buffers, respectively (177, 165 and 144 at 10,000). The stage count used 10 buffers in this Prisma 7 measurement. The due-stage and dead-letter counts each used 3. Planner choices depend on the stored estimates. `ANALYZE workflow_runs, workflow_stages, job_queue, outbox_events` restores the index plans. SQLite is bounded in that state too: its statements mark the active-status, unpublished, due and dead-letter terms as rare with `likelihood()`, so the planner searches the index whatever `sqlite_stat1` says (asserted at 10,000 and 100,000 rows on Prisma 6, 7 and 8). Two figures are read slightly differently. The dead-lettered count reads `outbox_events_dlqAt_idx` from its first non-NULL entry, so it visits only the dead letters' entries; on PostgreSQL it counts events whose `dlqAt` lies between 1970-01-01 and 9999-12-31, the range that lets the planner choose that index without statistics, and the engine never writes one outside it. A dead letter stamped before 1970 (only a test clock set that far back writes one) is not counted on PostgreSQL. The due-stage count uses `workflow_stages_status_idx` or, on PostgreSQL once its statistics say few stages carry a deadline, `workflow_stages_nextPollAt_idx`, which holds a terminal stage only until its job is settled. It writes nothing: no outbox event, no idempotency key, no transaction.
+`engine.stats` answers "is the engine keeping up?" without the engine taking a metrics dependency. It counts only active work (PENDING, RUNNING and SUSPENDED rows, plus unpublished and dead-lettered outbox events). The built-in adapters answer each figure from an index that leads with the active column, so the cost follows the amount of work in flight, not the size of the tables, when the tables were never analysed or their statistics are current: the plans are asserted on SQLite and on PostgreSQL in both states, with 500,000 published outbox events and 100,000 terminal runs, stages and jobs. Statistics that are out of date are the exception on PostgreSQL. When `ANALYZE` ran while most rows were active and the tables then grew by terminal rows without another (autovacuum off or behind, or a bulk load after the last `ANALYZE`), the planner still believes most rows are active and reads the whole table for the runs, jobs and unpublished-outbox counts: on Prisma 7 with 100,000 terminal rows per table, these counts used 1,725, 1,640 and 1,430 buffers, respectively (177, 165 and 144 at 10,000). The stage count used 10 buffers in this Prisma 7 measurement. The due-stage and dead-letter counts each used 3. Planner choices depend on the stored estimates. `ANALYZE workflow_runs, workflow_stages, job_queue, outbox_events` restores the index plans. SQLite is bounded in that state too: its statements mark the active-status, unpublished, due and dead-letter terms as rare with `likelihood()`, so the planner searches the index whatever `sqlite_stat1` says (asserted at 10,000 and 100,000 rows on Prisma 6, 7 and 8). Two figures are read slightly differently. The dead-lettered count reads `outbox_events_dlqAt_idx` from its first non-NULL entry, so it visits only the dead letters' entries; on PostgreSQL it counts events whose `dlqAt` lies between 1970-01-01 and 9999-12-31, the range that lets the planner choose that index without statistics, and the engine never writes one outside it. A dead letter stamped before 1970 (only a test clock set that far back writes one) is not counted on PostgreSQL. The due-stage count uses `workflow_stages_status_nextPollAt_idx` or, on PostgreSQL once its statistics say few stages carry a deadline, `workflow_stages_nextPollAt_idx`, which holds a terminal stage only until its job is settled. It writes nothing: no outbox event, no idempotency key, no transaction.
 
 ```typescript
 const stats = await kernel.dispatch({ type: "engine.stats" });
@@ -140,7 +140,7 @@ The figures come from separate queries, not one snapshot, so work that moves whi
 
 `engine.stats` reads through two optional port methods, `Persistence.getActiveWorkStats(now)` and `JobTransport.getJobStats()`. The built-in in-memory and Prisma adapters implement both. A custom port without one reports its sections as `{ available: false }` (`runs`, `stages` and `outbox` for persistence, `jobs` for the transport) instead of failing or reporting zero. See [Custom Adapters](../persistence/custom-adapters.md#active-work-stats).
 
-To export the gauges on every tick, combine the command with a host's `onTick` hook ([Node host](../hosts/node.md#exporting-gauges-with-ontick), [serverless host](../hosts/serverless.md#exporting-gauges-with-ontick)).
+Use `onTick` counts for local metrics. Sample `engine.stats` from one observer per queue at a slower cadence than the maintenance loop ([Node host](../hosts/node.md#exporting-gauges-with-ontick), [serverless host](../hosts/serverless.md#exporting-gauges-with-ontick)).
 
 ---
 
@@ -151,9 +151,9 @@ not rejected, which is the right default for AI work and also why there has
 to be an escape hatch: without one, a very large value is simply a very large
 row, read back in full on every replay.
 
-Stage outputs have never had that problem -- they go to the `blobStore` and
-the row keeps only `outputData._artifactKey`. Since 1.0 the same claim check
-covers the two other places a payload can grow without bound.
+Stage outputs go to the `blobStore` and the row keeps only
+`outputData._artifactKey`. The engine can also store large durable step
+results and job payloads by reference.
 
 ### Durable step results (automatic)
 
@@ -168,12 +168,7 @@ written to the `blobStore` and the row keeps a reference:
 Every write spills to a new key, so the blob a committed row names is never
 written again: a compare-and-set that does not apply (another execution won
 the row) leaves only its own blob, which it deletes, and one that replaces a
-spilled result deletes the blob the previous version named. Rows written
-before 1.0.0-alpha.21 name `workflow-v2/spill/steps/<stageRecordId>/<stepId>.json`
-and are still read through their reference; the new keys live under a
-separate prefix, so an older release's redrive, which clears the old prefix,
-cannot delete them. An older release's `run.purge` or `run.redrive` from
-the start leaves them in the blob store.
+spilled result deletes the blob the previous version named.
 
 This is on by default and needs no wiring: `createKernel` already has a
 `blobStore`, so it wraps the `stepLedger` you give it. Reads resolve the
@@ -230,7 +225,7 @@ await host.handleJob({
 There is no configuration in which a value spills with nowhere to go: the
 kernel's `blobStore` port is mandatory and `createSpillingJobTransport` takes
 one as an argument, so leaving the transport unwrapped simply keeps job
-payloads inline exactly as before.
+payloads inline.
 
 What *does* break is the same thing that breaks stage outputs: every process
 that executes or replays a run must read the **same** blob store. Reading a
@@ -266,13 +261,13 @@ A flush seeks directly to the next run head and skips runs with active claims, i
 
 The claim needs a raw read (`$queryRaw` or `$queryRawUnsafe`) on PostgreSQL and SQLite. `createPrismaWorkflowPersistence` refuses a root without one with `OutboxClaimUnsupportedError` (code `OUTBOX_CLAIM_UNSUPPORTED`). The interactive claim runs in a READ COMMITTED transaction whose first statement turns off sequential, bitmap and sort plans for that transaction. This pins the walk to its indexes. As an ordinary role on PostgreSQL 16, ten heads at 0, 10,000 and 100,000 live runs took at most 781 shared buffers and 2.1 ms in each of four statistics states: never analysed, analysed after the outbox drained, analysed on a few published rows, and current. Walking past 25,000 runs with active claims took 511 ms. Three client shapes cannot run those settings in the claim's transaction: a root without `$transaction`, a root with `skipInteractiveTransactions: true`, and a wrapper whose transaction view has no raw read (its claim runs on the root). They run the same single statement, so exclusion and order are unchanged, but the plan follows the statistics. With statistics taken on a few published rows, ten heads over 100,000 live runs read 54,487 shared buffers in 551 ms. With statistics taken after the outbox drained, a walk past 25,000 runs with active claims did not finish in 30 seconds. No statement shape avoids this. Any `"publishedAt" IS NULL` condition the live-run index can serve is also served by `outbox_events_publishedAt_idx`, and the planner prefers that index and a sort when the statistics promise almost no unpublished rows. On these shapes, run `ANALYZE outbox_events` after bulk loads, or use the default interactive transaction.
 
-Fencing costs statements. On PostgreSQL a page costs a transaction with the planner settings and the claim (`BEGIN`, the isolation level, the settings, the claim, `COMMIT`) and one acknowledgement write per run whose events finish apart: 6 driver statements for a page of eight events, from one run or from eight that finish together. An alpha.20 flusher stamped a page in one statement. In a paired local benchmark (Prisma 7, PostgreSQL 16, medians of six runs in rotated order), such a page took 3.1 to 3.5 ms against 0.5 to 0.9 ms for alpha.20, and eight one-event flushes took 19.7 ms (48 statements) against 3.2 ms (8). On SQLite a page costs 3 statements (a one-row read that lets an idle flush skip the write lock, the claim and the acknowledgement) against 9 for alpha.20, and took 1.1 to 1.3 ms against 2.2 to 2.9 ms; eight one-event flushes took 10.0 ms (24 statements) against 3.3 ms (16).
+On PostgreSQL each claim page pays for a transaction, planner settings and the claim query. Acknowledgements for runs finishing together can share a write. SQLite checks for work before taking a write lock, so an idle flush costs one read. Batch events to amortize the claim cost, keeping each page small enough for the sink to finish within the lease.
 
 The sink or plugin receives an optional second argument `{ eventId, workflowRunId, sequence, attempt }`. Deduplicate with `eventId`. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. `attempt` is the number of recorded failures plus one; crashes and overlapping emits can repeat that number. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Once failures reach `maxRetries` (default 3), the event is dead-lettered and does not retry until `plugin.replayDLQ` resets it. The poller advances runs independently of the sink. Maintenance ticks and `runToCompletion` bound their waits for outbox delivery (5 seconds by default).
 
 `maxEvents` bounds how many events a flush claims. Each claim permits at most one emit. Its default lifetime is 60 seconds across the page, regardless of its size. A slow sink can delay acquisition of another page by that dispatch. Other flushes can continue through the saved rotation position. The lease clock starts before sending the claim query. After awaiting the claim the flush checks the local expiry immediately before invoking the sink. A claim returned after expiry produces a warning and degraded result with no delivery from that claim. A pause or competing database change can still occur between that check and the effect. Consumers deduplicate using the event ID. The serverless post-job claim lasts `outboxFlushTimeoutMs + 60_000` milliseconds (capped at 2,147,483,647); the timeout stops the dispatch from starting further claims or emits. An already-started emit can settle under the owner fence. Node shutdown uses the remaining shutdown wait plus 60,000 ms, with the same cap. Repeated crashes or indefinitely slow sink calls can cause repeated deliveries; there is no fixed total duplicate bound. Clocks on hosts must be synchronized for expiry decisions.
 
-`engine.stats` and `getUnpublishedOutboxEvents` include claimed events until publication. The console shows a live claim as claimed. Age-based `run.purge` leaves outbox rows for delivery. During a rolling upgrade an alpha.20 flusher ignores the new claim and can stamp an undelivered event as published; the new guarantee starts only after all alpha.20 flushers stop. A legacy stamp without a claim is treated as published and a legacy event already lost that way cannot be recovered.
+`engine.stats` and `getUnpublishedOutboxEvents` include claimed events until publication. The console shows a live claim as claimed. Age-based `run.purge` leaves outbox rows for delivery.
 
 Targeted erasure removes all outbox events of each erased run. `engine.prune` removes old published events of terminal runs. When age-based purge has deleted a run, an outbox flush still skips live claims until they expire, published rows, and dead letters awaiting replay. If a persistence write fails, `kernel.dispatch` rejects without logging; host maintenance logs `outbox.flush error` and reports degraded delivery. A later flush recovers still-claimed rows after expiry; if the write committed before the error, its recorded outcome applies.
 
@@ -333,7 +328,7 @@ The default console sink emits warnings and errors and enables debug and info wi
 
 ## Idempotency Engine
 
-To support safe retries in distributed networks, commands like `run.create`, `job.execute`, `run.redrive` and `run.rerunFrom` accept an optional `idempotencyKey`.
+To support safe retries in distributed networks, commands like `run.create`, `job.execute` and `run.redrive` accept an optional `idempotencyKey`.
 
 * **Duplicate Prevention**: If a key has already completed execution, re-submitting the command immediately returns the previously cached output from the `IdempotencyKey` table without running it again.
 * **In-Progress Guard**: If the command is currently running, subsequent dispatches throw an `IdempotencyInProgressError`.

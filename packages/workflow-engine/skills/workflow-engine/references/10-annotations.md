@@ -1,6 +1,6 @@
 # Annotations — first-class provenance
 
-**Available from v0.8.0.** First-class API for attaching typed key-value facts to runs and stages, so future agents can read a run's history coherently. Inspired by OpenTelemetry semantic conventions.
+Attach typed key-value facts to runs and stages so future agents can understand why a workflow made a decision.
 
 ## When to use
 
@@ -13,7 +13,7 @@
 
 - **Time-ordered narrative logs**: use `ctx.log(...)`. Annotations are key-addressable; logs are time-ordered.
 - **State transitions**: the kernel emits `stage:started`/`completed`/`failed` events automatically. Don't duplicate them.
-- **Large rich blobs**: put queryable scalars in `attributes`, attach the blob via the `payload` slot.
+- **Large evidence files** belong in shared storage. Attach a stable reference and a few facts.
 
 ## Three call forms
 
@@ -38,10 +38,10 @@ ctx.annotate({
     "decision.alternatives": ["low", "medium", "high"],
     "decision.used_fallback": true,
   },
-  payload: { fullModelResponse: { /* opt-in rich blob */ } },
-  idempotencyKey: "decision-stage-1-attempt-0",
 });
 ```
+
+The batch form creates one row per defined attribute. The actor and payload are copied to every row. Five attributes carrying a 100 KB response duplicate that response across five rows. Store large evidence once and attach its key.
 
 All three return `void` — writes are buffered and flushed atomically with the stage outcome. `undefined` values are dropped silently (OTel pattern: `ctx.annotate("x.id", maybeId)` is safe without guards).
 
@@ -83,13 +83,13 @@ Single atomic transaction. With `idempotencyKey`, retries on the same `(runId, k
 ## Query API
 
 ```ts
-// Everything attached to a run, ordered by createdAt then id
+// The first 1,000 annotations, ordered by createdAt then id
 await kernel.annotations.list(runId);
 
 // Filters (all AND-combined)
 await kernel.annotations.list(runId, {
   key: "decision.outcome",        // exact key
-  keyPrefix: "decision.",          // namespace prefix (uses index on Postgres)
+  keyPrefix: "decision.",          // literal namespace prefix
   scope: "stage",                  // "run" | "stage" | custom
   scopeId: "classify-urgency",
   actorId: "triage-v3",
@@ -105,12 +105,11 @@ await kernel.annotations.list(runId, {
 
 `keyPrefix` is literal: `%`, `_`, backslash and quotes are data, not pattern syntax. Blob-store `list` and AI logger `listCalls` / `getStats` use the same literal-prefix rule.
 
-- **Postgres**: `keyPrefix` uses the `(workflowRunId, key)` btree index (LIKE 'prefix.%' range scan).
-- **SQLite**: same query path; `LIKE` is case-insensitive by default and may scan at scale. The engine convention is lowercase keys, which keeps the scan fast for small-to-mid datasets. For high-volume SQLite, consider Postgres.
+PostgreSQL can narrow by run using the compound key. Prefix range use also depends on collation, operator class and plan. SQLite LIKE folds ASCII case by default. Choose lowercase keys for consistency. Check the [optional prefix indexes](17-database-performance.md#query-indexes) for large histories.
 
-Value content is never queryable via the persistence port — only by key. If you need indexed value filtering for a specific attribute, extract that column in your own schema.
+`kernel.annotations.list` reads one run at a time. The built-in filters do not search values or payloads. For cross-run dashboards, project selected facts into a reporting table indexed for your queries. Avoid looping over runs and loading every annotation.
 
-## Conventions catalog (v0.8)
+## Conventions catalog
 
 Importable from `@bratsos/workflow-engine/conventions`. All `stable` unless noted.
 
@@ -166,7 +165,7 @@ that delete stage records.
 
 ### `run.supersededAttempt`
 
-Written by `run.redrive` (and therefore by the deprecated `run.rerunFrom`)
+Written by `run.redrive`
 for every stage record the redrive replaces, in the same transaction as the
 replacement — so a rollback takes the archive with it. Exported as
 `SUPERSEDED_ATTEMPT_KEY` from `@bratsos/workflow-engine/kernel`. Scope `"stage"`, `scopeId` the stage id, `attempt`
@@ -217,45 +216,20 @@ external effect is possible under that `externalKey`. See
 - Pluralization rule (OTel): singular name = scalar value; plural name = array value. So `approval.approvers: string[]` always, even with one approver.
 - Three-segment structure preferred: `namespace.noun.qualifier`.
 
-## Migration from `WorkflowRun.metadata`
-
-The `metadata` parameter on `RunCreateCommand` was deprecated in 0.8 and is **removed in 1.0** — pass `annotations` instead (see "At run creation" above). Existing rows with `WorkflowRun.metadata` populated are still projected as virtual `legacy.metadata.*` annotations when you call `kernel.annotations.list(runId)`:
-
-```ts
-// Run was created with:
-//   metadata: { tenantId: "acme", source: "webhook" }
-
-await kernel.annotations.list(runId);
-// → [
-//     { key: "legacy.metadata.source", value: "webhook", scope: "run", ... },
-//     { key: "legacy.metadata.tenantId", value: "acme", scope: "run", ... },
-//   ]
-```
-
-No dual-write — the column remains source of truth for legacy rows. If you want to explicitly migrate a row, attach the keys yourself and the shim stops projecting:
-
-```ts
-await kernel.annotations.attach(runId, {
-  attributes: { "legacy.metadata.tenantId": "acme" },
-});
-```
-
 ## Annotation vs log vs outbox — decision matrix
-
-A fresh agent dropped into a workflow will mis-classify if they don't internalize this:
 
 | You want to record... | Use | Why |
 |---|---|---|
 | Time-ordered narrative for debugging | `ctx.log("INFO", "msg", { meta })` | Logs are streams; `metadata` is per-line context, not indexed by key |
 | A state transition (started/completed/failed/suspended) | Don't — kernel emits the outbox event for you | Don't duplicate kernel-emitted facts |
-| A decision the agent made (outcome, rationale, evidence, alternatives) | `ctx.annotate(Decision.*, ...)` | Key-addressable, queryable across runs, atomic with stage outcome |
-| Who/what triggered the run | `run.create` with `annotations: [{ "trigger.*": ... }]` | Atomic with run creation, queryable later |
+| A decision the agent made (outcome, rationale, evidence, alternatives) | `ctx.annotate(Decision.*, ...)` | Filter by key within a run. Writes commit with the stage outcome |
+| Who/what triggered the run | `run.create` with `annotations: [{ attributes: { "trigger.source": source } }]` | Atomic with run creation, queryable later |
 | Post-hoc human action on a run (approval, override, review note) | `kernel.annotations.attach(...)` | Single transaction, idempotent retries |
 | The actual stage output (what downstream stages consume) | `return { output: ... }` | Outputs are the contract between stages; annotations are out-of-band |
-| Large blob (full model response, debug trace) | `ctx.annotate({ attributes, payload: { ... } })` | `payload` is not indexed but lives alongside the queryable attributes |
+| Large blob (full model response, debug trace) | `ctx.storage.save(key, evidence)` and a small annotation with the key | One stored copy of the evidence |
 | A workflow-level artifact (file, embedding, generated content) | `ctx.storage.save(key, data)` | Artifacts live in the BlobStore; annotations are for labels/facts about them |
 
-**Rule of thumb**: if you'd want to filter or query by it across runs, it's an annotation. If it's a story being told in order, it's a log. If it's a state transition, the kernel handles it.
+Use annotation keys to find facts in a run. Use logs for a narrative. The kernel records state transitions.
 
 ## Query patterns
 
@@ -295,20 +269,34 @@ const trail = await kernel.annotations.list(runId, {
 const byStage = new Map<string, typeof trail>();
 for (const a of trail) {
   const k = a.scopeId ?? "<run>";
-  byStage.set(k, [...(byStage.get(k) ?? []), a]);
+  const group = byStage.get(k);
+  if (group) group.push(a);
+  else byStage.set(k, [a]);
 }
 ```
 
 ### Walking a chain of runs via `trigger.parent_run_id`
 
+Each hop requires a separate lookup. Bound the depth and detect cycles. If this path is frequent, include the root run ID when creating each child so later reads need a single lookup.
+
 ```ts
 async function findChainRoot(runId: string): Promise<string> {
-  const trigger = await kernel.annotations.list(runId, {
-    key: "trigger.parent_run_id",
-    limit: 1,
-  });
-  const parent = trigger[0]?.value as string | undefined;
-  return parent ? findChainRoot(parent) : runId;
+  const seen = new Set<string>();
+  for (let hop = 0; hop < 32; hop++) {
+    if (seen.has(runId)) throw new Error("Cycle in parent run chain");
+    seen.add(runId);
+    const [trigger] = await kernel.annotations.list(runId, {
+      scope: "run",
+      key: "trigger.parent_run_id",
+      limit: 1,
+    });
+    if (!trigger) return runId;
+    if (typeof trigger.value !== "string" || !trigger.value) {
+      throw new Error("Invalid parent run ID");
+    }
+    runId = trigger.value;
+  }
+  throw new Error("Parent lookup budget exhausted");
 }
 ```
 
@@ -322,31 +310,28 @@ const lastHour = await kernel.annotations.list(runId, {
 
 ## Patterns for structured decision provenance
 
-The minimal-but-useful "decision" annotation shape, derived from agent-orchestration use cases:
+Use an immutable evidence ID for each distinct decision. Save the evidence once and include its key as a separate attribute. On durable replays perform the write inside a step with a stable ID. A blob write is separate from the annotation transaction, so account for orphaned blobs in your retention policy.
 
 ```ts
+const evidenceKey = await ctx.step.run(`save-evidence-${evidenceId}`, async () => {
+  const key = ctx.storage.getStageKey(ctx.stageId, `evidence-${evidenceId}`);
+  await ctx.storage.save(key, fullModelOutput);
+  return key;
+});
 ctx.annotate({
   actor: { kind: "agent", id: "triage", version: "v3" },
   attributes: {
-    "decision.outcome": chosen,                     // the answer
-    "decision.rationale": explanation,              // why
-    "decision.confidence": score,                   // 0–1
-    "decision.alternatives": alternativesConsidered,// what else was on the table
-    "decision.used_fallback": ranKeywordFallback,   // did we use the primary signal?
-  },
-  payload: {
-    rawAIResponse: fullModelOutput,                  // the evidence
+    "decision.outcome": chosen,
+    "decision.rationale": explanation,
+    "decision.confidence": score,
+    "decision.alternatives": alternativesConsidered,
+    "decision.used_fallback": ranKeywordFallback,
+    "acme.decision.evidence_key": evidenceKey,
   },
 });
 ```
 
-Why each field earns its place:
-- `outcome`: queryable. Lets you ask "how many runs decided X?"
-- `rationale`: human-readable; what a human reviewer or future agent reads first.
-- `confidence`: lets you find low-confidence decisions to spot-check.
-- `alternatives`: makes the decision space visible — "we considered X, picked Y." Plural per OTel rule.
-- `used_fallback`: cheap boolean for filtering all fallback paths.
-- `payload.rawAIResponse`: the evidence trail without polluting the queryable layer.
+The outcome and rationale give reviewers the decision and its reason. Include confidence, alternatives or fallback status only when they help explain the decision.
 
 ## Testing annotations
 
@@ -420,25 +405,9 @@ await kernel.annotations.attach(runId, { ... });
 
 Calling `persistence.appendAnnotations` directly bypasses the buffer-and-flush guarantee. Annotations could persist while the stage rolls back, or vice versa.
 
-### Don't use `value` as a blob slot
+### Keep evidence out of repeated rows
 
-```ts
-// ❌ Wrong — defeats key-prefix querying, breaks cross-DB indexing
-ctx.annotate("decision", {
-  outcome: "low",
-  evidence: { /* large nested object */ },
-});
-
-// ✅ Right — scalars in `value`, blobs in `payload`
-ctx.annotate({
-  attributes: {
-    "decision.outcome": "low",
-  },
-  payload: { evidence: { /* large nested object */ } },
-});
-```
-
-The `value` column is indexed and meant for scalars/arrays. The `payload` column is the explicit blob slot.
+Use scalars or scalar arrays for `value` and reserve `payload` for small structured details. Neither field is indexed by the shipped schema. Annotations do not automatically spill to blob storage. Each attribute row copies the payload. Opt-in `annotation:created` events include the key and value and omit the payload.
 
 ### Don't use `idempotencyKey` for stage-scope annotations
 
@@ -461,7 +430,7 @@ The buffer-and-flush model makes stage-scope writes inherently atomic. Idempoten
 ## Best practices
 
 - **Use TypedKeys for well-known concepts**: `ctx.annotate(Decision.outcome, ...)` beats `ctx.annotate("decision.outcome", ...)` because the value type is checked and typos are caught at compile time.
-- **Prefer scalars and scalar arrays in `attributes`**: they're indexable and queryable. Use the `payload` slot for rich blobs.
+- **Prefer scalars and scalar arrays** for attributes. Use a storage key for large evidence.
 - **Set `actor` on every annotation**: the future agent reading this should know who recorded it.
 - **Org-prefix custom keys**: `acme.compliance.signoff`, not `compliance.signoff`. Prevents accidental collisions with future engine conventions.
 - **Use `idempotencyKey` for retry-sensitive paths**: external attach calls especially. Stage-scope annotations don't need it.
@@ -471,7 +440,7 @@ The buffer-and-flush model makes stage-scope writes inherently atomic. Idempoten
 
 ## Reruns and the `attempt` axis
 
-`run.redrive` (and the deprecated `run.rerunFrom`, which delegates to it) reopens the stage records of the resumed execution group in place, bumping each record's `attempt` by one, and deletes the records after it; `from: { kind: "start" }` recreates the first group at one past the max attempt across the superseded stages. A downstream stage recreated by the next `run.transition` starts at attempt 0 again — a stage's `attempt` counts executions of its own row (job retries bump it too), and is never copied from an earlier group. `ctx.annotate(...)` inherits the record's `attempt` for the new annotations. Annotations from the prior attempt survive with their original `attempt` value: on a reopened record they still point at the same stage record id, and on a deleted one the FK is `SetNull`.
+`run.redrive` reopens the stage records of the resumed execution group in place, bumping each record's `attempt` by one, and deletes the records after it; `from: { kind: "start" }` recreates the first group at one past the max attempt across the superseded stages. A downstream stage recreated by the next `run.transition` starts at attempt 0 again — a stage's `attempt` counts executions of its own row (job retries bump it too), and is never copied from an earlier group. `ctx.annotate(...)` inherits the record's `attempt` for the new annotations. Annotations from the prior attempt survive with their original `attempt` value: on a reopened record they still point at the same stage record id, and on a deleted one the FK is `SetNull`.
 
 This means a single run's annotations can carry multiple `attempt` values, distinguishing decisions made on different runs of the same logical stage. Filter by `attempt` to look at just one attempt:
 
@@ -487,7 +456,7 @@ const allAttempts = await kernel.annotations.list(runId, { keyPrefix: "decision.
 
 By default, writing an annotation does **not** emit an outbox event. If a plugin or external system needs push notifications on annotation writes (audit pipelines, SIEM, live dashboards), set `emitEvent: true` and the engine writes an `annotation:created` outbox event in the same transaction as the annotation row.
 
-**Caveat when combining `emitEvent` with `idempotencyKey`:** the engine skips duplicate `(workflowRunId, key, idempotencyKey)` rows under the unique constraint, but emits one `annotation:created` event per input regardless. On a retry with the same idempotency key, the row is deduplicated (correct) but the event fires again. Deduplicate repeated delivery of one outbox event by its `eventId`. `(workflowRunId, sequence)` orders events within a run but is not a permanent identity: deleting the newest outbox rows by SQL can let Prisma reuse a sequence. To collapse distinct events for the same annotation operation, also use `(causationId, key)` or a stable operation identifier in the payload; do not assume one event per persisted row.
+**Caveat when combining `emitEvent` with `idempotencyKey`:** the engine skips duplicate `(workflowRunId, key, idempotencyKey)` rows under the unique constraint, but emits one `annotation:created` event per input regardless. On a retry with the same idempotency key, the row is deduplicated (correct) but the event fires again. Deduplicate repeated delivery of one outbox event by its `eventId`. `(workflowRunId, sequence)` orders events within a run but is not a permanent identity: deleting the newest outbox rows by SQL can let Prisma reuse a sequence. For distinct events from one logical operation, use a stable application identifier carried in the event value. The event omits the annotation payload and idempotency key.
 
 ```ts
 // Stage-scope
@@ -529,6 +498,6 @@ Keep emission off for high-volume runs — every emit-on annotation is one outbo
 
 ## Cancellation safety
 
-When `run.cancel` commits **before** a stage's Phase 3 (or Phase 2 suspended-poll) transaction begins, the transaction reads the cancelled status from the run, throws, and rolls back atomically — the stage's annotations, status update, and outbox events all roll back together. This closes the common race window where cancel had clearly committed first but the stage was still mid-flight.
+Stage writes check that the run is `RUNNING` inside the transaction. If a cancellation has already committed, the stage update, annotations and outbox writes roll back together. The stage write also checks its version. A suspended poll additionally claims the run by version.
 
-There is a residual narrow window where cancel commits **after** the transaction's status check but **before** the transaction commits. Under standard READ COMMITTED isolation the status check is not a row lock, so a concurrent cancel can still slip through that gap. The window is small (microseconds inside a transaction) and applies equally to all Phase 3 writes (stage status, outbox events, annotations) — annotations don't introduce the race, they just inherit it. A future engine release may close this fully via `SELECT ... FOR UPDATE` or coordinated optimistic locking; for now consumers who need stronger cancel atomicity should rely on the kernel's existing ghost-job detection downstream.
+A status read alone does not lock a run under READ COMMITTED isolation. Keep these transaction and version checks in custom adapters, and make any external effects independently idempotent.

@@ -1,20 +1,17 @@
 ---
 name: workflow-engine
-description: Guide for @bratsos/workflow-engine - a type-safe workflow engine with AI integration, stage pipelines, and persistence. Use when building multi-stage workflows, AI-powered pipelines, implementing workflow persistence, defining stages, or working with batch AI operations. For upgrades between published versions, route through `migrations/README.md`.
+description: Guide for @bratsos/workflow-engine - a type-safe workflow engine with AI integration, stage pipelines, and persistence. Use when building multi-stage workflows, AI-powered pipelines, implementing workflow persistence, defining stages, working with batch AI operations, or tuning database performance, polling, retention and indexes. For upgrades between published versions, route through `migrations/README.md`.
 license: MIT
 metadata:
   author: bratsos
-  version: "0.4.0"
   repository: https://github.com/bratsos/workflow-engine
 ---
-
-## Upgrading between versions
-
-When the user wants to upgrade `@bratsos/workflow-engine` in their project (e.g., "upgrade my project to the latest workflow-engine version", "I just bumped workflow-engine, walk me through the migration"), route to `migrations/README.md` — the upgrade router. It explains how to detect the installed and previous versions, find the relevant migration guides, and apply them in order. Multi-version upgrades (e.g., 0.6 → 0.8) load and apply multiple migration files sequentially.
 
 # @bratsos/workflow-engine Skill
 
 Type-safe workflow engine for building AI-powered, multi-stage pipelines with persistence and batch processing support. Uses a **command kernel** architecture with environment-agnostic design.
+
+For a library upgrade, start with the [migration router](migrations/README.md). It identifies the source and target versions and selects the steps in order.
 
 ## Architecture Overview
 
@@ -40,7 +37,16 @@ The **kernel** is a pure command dispatcher. All workflow operations are express
 - User wants to rerun a workflow from a specific stage
 - User needs to test workflows with in-memory adapters
 
+## Database defaults
+
+- Share one client and one set of adapters per process. Pass the same job transport to the kernel and host. All workers and pollers need access to the same blob store.
+- Poll with `persistence.getRunStatus(runId)`. Handle `null` when the run is absent. Load details on demand, use cursor pages for history, and use `aiCallLogger.getStats(topicPrefix)` or `costByTenant` for totals.
+- Keep outputs and annotation payloads small. Store large evidence once and pass its key. Batch related attributes and use the bulk methods on custom stores when available.
+- Follow [Persistence setup](references/05-persistence-setup.md) for your Prisma major and [Database performance](references/17-database-performance.md) for query indexes, pool sizing, retention and profiling.
+
 ## Quick Start
+
+This example uses the Prisma schema with `WorkflowBlob`. Supply your Prisma client, the application’s event sink and a stable request ID. Use a unique worker ID for each worker.
 
 ```typescript
 import { defineStage, defineWorkflow } from "@bratsos/workflow-engine";
@@ -51,7 +57,8 @@ import {
   createPrismaJobQueue,
   createPrismaStepLedger,
   createPrismaAICallLogger,
-} from "@bratsos/workflow-engine";
+  createPrismaBlobStore,
+} from "@bratsos/workflow-engine/persistence/prisma";
 import { z } from "zod";
 
 // 1. Define a stage
@@ -78,22 +85,26 @@ const workflow = defineWorkflow({
   .pipe(processStage)
   .build();
 
-// 3. Create kernel (`prisma` is the project's Prisma 6 or 7 client, or `fromPrisma8(db)` on Prisma 8)
+// 3. Use a Prisma 6 or 7 client or fromPrisma8(db). For SQLite set databaseType to "sqlite".
+const options = { databaseType: "postgresql" } as const;
+const persistence = createPrismaWorkflowPersistence(prisma, options);
+const jobTransport = createPrismaJobQueue(prisma, options);
+const aiCallLogger = createPrismaAICallLogger(prisma, options);
 const kernel = createKernel({
-  persistence: createPrismaWorkflowPersistence(prisma),
-  blobStore: myBlobStore,
-  jobTransport: createPrismaJobQueue(prisma),
+  persistence,
+  blobStore: createPrismaBlobStore(prisma, options),
+  jobTransport,
   eventSink: myEventSink,
   clock: { now: () => new Date() },
   registry: createWorkflowRegistry([workflow]), // enumerable, so definition-version filtering works (see 13-definition-versioning.md)
-  stepLedger: createPrismaStepLedger(prisma), // needed for ctx.step.* (durable steps)
-  services: { aiLogger: createPrismaAICallLogger(prisma) }, // ctx.ai / ctx.step.ai
+  stepLedger: createPrismaStepLedger(prisma, options), // needed for ctx.step.* (durable steps)
+  services: { aiLogger: aiCallLogger }, // ctx.ai / ctx.step.ai
 });
 
 // 4. Start a Node host
 const host = createNodeHost({
   kernel,
-  jobTransport: createPrismaJobQueue(prisma),
+  jobTransport,
   workerId: "worker-1",
 });
 await host.start();
@@ -101,7 +112,7 @@ await host.start();
 // 5. Dispatch a command
 await kernel.dispatch({
   type: "run.create",
-  idempotencyKey: crypto.randomUUID(),
+  idempotencyKey: `my-workflow:${requestId}`, // reuse on retries of this request
   workflowId: "my-workflow",
   input: { data: "hello" },
 });
@@ -113,14 +124,14 @@ await kernel.dispatch({
 |--------|------|-------------|---------|
 | `defineStage` | Function | `@bratsos/workflow-engine` | Create sync stages. Curried form `defineStage<TContext>()({...})` is recommended when you need typed `ctx.require()`/`ctx.optional()` — see 01-stage-definitions.md |
 | `createWorkflowRegistry` | Function | `@bratsos/workflow-engine/kernel` | Build an enumerable `WorkflowRegistry` from a list of workflows; required for definition-version filtering (a hand-written `{ getWorkflow }` cannot enumerate) |
-| `defineWorkflow` | Function | `@bratsos/workflow-engine` | **Recommended** way to build a workflow (options-object API, v0.11+); returns a `WorkflowBuilder` to `.pipe()`/`.parallel()`/`.build()` |
+| `defineWorkflow` | Function | `@bratsos/workflow-engine` | Create a `WorkflowBuilder` with `.pipe()`/`.parallel()`/`.build()` |
 | `WorkflowBuilder` | Class | `@bratsos/workflow-engine` | Chain stages into workflows: `.stage(id, def)` (typed `ctx.require`, dependency ids checked), `.stage(prebuilt)`, `.pipe()`, `.parallel([...])` / `.parallel((group) => ...)`, `.build()`. Create it with `defineWorkflow(id, options?)` or `defineWorkflow({...})` |
 | `createKernel` | Function | `@bratsos/workflow-engine/kernel` | Create command kernel |
 | `createNodeHost` | Function | `@bratsos/workflow-engine-host-node` | Create Node.js host |
 | `createServerlessHost` | Function | `@bratsos/workflow-engine-host-serverless` | Create serverless host |
 | `defineRemoteStage` / `createActivityWorker` | Function | `@bratsos/workflow-engine-host-remote` | Run a stage on a credential-free remote worker (see 11-remote-activity-workers.md) |
 | `createRoutingExecutor` / `createLocalExecutor` | Function | `@bratsos/workflow-engine/kernel` | `ActivityExecutor` port: route specific stages to a remote executor / default in-process executor |
-| `NonRetryableError` / `isNonRetryableError` | Class / Function | `@bratsos/workflow-engine` | Throw from a stage or `ctx.step.run` body when a retry cannot help: no step `retries`, no job or poll retry (see 12-durable-steps.md); `retryIf` on `StepRunOptions` decides per error. During a rolling deploy, hosts on an earlier release do not honour it (see 12-durable-steps.md). |
+| `NonRetryableError` / `isNonRetryableError` | Class / Function | `@bratsos/workflow-engine` | Throw from a stage or `ctx.step.run` body when a retry cannot help: no step `retries`, no job or poll retry (see 12-durable-steps.md); `retryIf` on `StepRunOptions` decides per error. |
 | `createAIHelper` | Function | `@bratsos/workflow-engine` | AI operations (text, object, embed, evaluate, transcribe, batch) with AI SDK & OpenRouter batch support |
 | `registerEmbeddingProvider` | Function | `@bratsos/workflow-engine` | Register custom embedding providers (Voyage, Cohere, etc.) |
 | `registerEvaluationProvider` | Function | `@bratsos/workflow-engine` | Register a custom evaluation (decision) model provider |
@@ -132,10 +143,10 @@ await kernel.dispatch({
 | `definePlugin` | Function | `@bratsos/workflow-engine/kernel` | Define kernel plugins |
 | `createPluginRunner` | Function | `@bratsos/workflow-engine/kernel` | Create plugin event processor |
 | `typedKey` | Function | `@bratsos/workflow-engine/conventions` | Define a well-known annotation key with linked value type |
-| `Trigger` / `Decision` / `Approval` / `Revision` | Constants | `@bratsos/workflow-engine/conventions` | Well-known annotation key namespaces (v0.8+) |
-| `RunReapStuckCommand` / `RunReapStuckResult` | Types | `@bratsos/workflow-engine` | `run.reapStuck` command/result shapes (export-drift fix, v0.11+) |
-| `ModelFilter` | Type | `@bratsos/workflow-engine` | Filter shape for `listModels({ filter })` (export-drift fix, v0.11+) |
-| `persistenceConformanceSuite` / `jobQueueConformanceSuite` / `aiCallLoggerConformanceSuite` / `stepLedgerConformanceSuite` | Function | `@bratsos/workflow-engine/testing` | Vitest conformance suites for validating custom adapters (v0.11+; `stepLedgerConformanceSuite` v1.0) |
+| `Trigger` / `Decision` / `Approval` / `Revision` | Constants | `@bratsos/workflow-engine/conventions` | Well-known annotation key namespaces |
+| `RunReapStuckCommand` / `RunReapStuckResult` | Types | `@bratsos/workflow-engine` | `run.reapStuck` command/result shapes |
+| `ModelFilter` | Type | `@bratsos/workflow-engine` | Filter shape for `listModels({ filter })` |
+| `persistenceConformanceSuite` / `jobQueueConformanceSuite` / `aiCallLoggerConformanceSuite` / `stepLedgerConformanceSuite` | Function | `@bratsos/workflow-engine/testing` | Vitest conformance suites for validating custom adapters |
 
 ## Kernel Commands
 
@@ -148,7 +159,6 @@ All operations go through `kernel.dispatch(command)`:
 | `run.transition` | Advance to next stage group or complete |
 | `run.cancel` | Cancel a running workflow (authoritative: cascades to stages + jobs) |
 | `run.redrive` | Retry (`from: { kind: "lastFailure" }`, default), restart (`"start"`) or rerun from a stage (`"stage"`) on the same run id; optionally re-pin with `definitionVersion: "latest"`. The superseded attempt is archived under `run.supersededAttempt` (see 14-redrive.md) |
-| `run.rerunFrom` | **Deprecated** — use `run.redrive`. Rerun from a specific stage; delegates to `run.redrive` (accepts an optional `idempotencyKey`) |
 | `run.listVersions` | Per-definition-version run counts: has a version drained, and which versions have active runs nobody here serves (see 13-definition-versioning.md) |
 | `engine.stats` | Read-only gauges of active work: runs, stages, jobs and outbox events by status, the oldest PENDING run/job, due SUSPENDED stages, unpublished and dead-lettered events (`{}` → `{ at, runs, stages, jobs, outbox }`; a section is `{ available: false }` when the port lacks `getActiveWorkStats` / `getJobStats`; see 03-runtime-setup.md) |
 | `run.purge` | Delete terminal runs by age, run IDs or tenant. Targeted erasure also removes attributed AI calls, outbox events and idempotency keys and returns per-store counts and failures |
@@ -197,50 +207,21 @@ const myStage = defineStage({
 });
 ```
 
-`ctx.step`, `ctx.ai`, `ctx.aiLogger` and `ctx.abortSignal` are always present on the context (1.0). `ctx.step.*` needs `createKernel({ stepLedger })`; `ctx.ai` needs `createKernel({ services: { aiLogger } })`.
+`ctx.step`, `ctx.ai`, `ctx.aiLogger` and `ctx.abortSignal` are always present on the context. `ctx.step.*` needs `createKernel({ stepLedger })`; `ctx.ai` needs `createKernel({ services: { aiLogger } })`.
 
-### Async Batch Stage (legacy mode)
+### Batch AI work
 
-Prefer `ctx.step.ai.map(id, items, { policy: "batch" })` inside a plain `defineStage` for new code — the batch bookkeeping then lives in the step ledger (12-durable-steps.md). The `mode: "async-batch"` / `checkCompletion` shape still runs; `defineAsyncBatchStage` was removed from the root entry at 1.0, so write it as `defineStage({ mode: "async-batch", ... })`:
+Use `ctx.step.ai.map` inside `defineStage` with a step ledger and AI logger. The ledger records the batch handle, polls and results for replay. Use stable IDs from the input. A crash before the submit handle is saved can require provider adoption or a retry that incurs a second charge. See [durable steps](references/12-durable-steps.md) and [batch stages](references/06-async-batch-stages.md).
 
 ```typescript
-const batchStage = defineStage({
-  id: "batch-process",
-  name: "Batch Process",
-  mode: "async-batch",
-  schemas: { input: "none", output: OutputSchema, config: ConfigSchema },
-
-  async execute(ctx) {
-    if (ctx.resumeState) {
-      return { output: await ctx.storage.load(ctx.storage.getStageKey(ctx.stageId, "batch-result")) };
-    }
-
-    const batch = ctx.ai.batch("gemini-2.5-flash", "google"); // ctx.ai is scoped to workflow.<runId>.stage.<stageId>
-    const handle = await batch.submit(requests);
-
-    return {
-      suspended: true,
-      state: {
-        batchId: handle.id,
-        submittedAt: new Date().toISOString(),
-        pollInterval: 60000,
-        maxWaitTime: 3600000,
-        metadata: { batchRefs: handle.refs },
-      },
-      pollConfig: { pollInterval: 60000, maxWaitTime: 3600000, nextPollAt: new Date(Date.now() + 60000) },
-    };
-  },
-
-  async checkCompletion(suspendedState, ctx) {
-    const batch = ctx.ai.batch("gemini-2.5-flash", "google");
-    const status = await batch.getStatus(suspendedState.batchId, suspendedState.metadata);
-    if (status.status === "completed") {
-      const results = await batch.getResults(suspendedState.batchId, suspendedState.metadata);
-      return { ready: true, output: { results } };
-    }
-    if (status.status === "failed") return { ready: false, error: "Batch failed" };
-    return { ready: false, nextCheckIn: 60000 };
-  },
+// Inside execute(ctx)
+const results = await ctx.step.ai.map("extract", ctx.input.docs, {
+  model: "gemini-2.5-flash",
+  schema: SectionSchema,
+  prompt: (doc) => `Extract sections from:\n${doc.text}`,
+  itemId: (doc) => doc.id,
+  policy: "batch",
+  batch: { pollEvery: "60s", timeout: "24h", onExpiry: "fail" },
 });
 ```
 
@@ -256,7 +237,7 @@ const workflow = defineWorkflow({
   name: "Workflow Name",
   description: "Description",
   input: InputSchema,
-  // no `output` option (removed at 1.0): the workflow output schema is always the last stage's
+  // The final execution group determines the workflow output.
 })
   .pipe(stage1)                          // Group 0
   .pipe(stage2)                          // Group 1
@@ -292,8 +273,8 @@ const kernel = createKernel({
   // stepLedger,  // optional StepLedger port - required for ctx.step.* (InMemoryStepLedger / createPrismaStepLedger)
   // services: { aiLogger, ai? }, // optional - backs ctx.ai / ctx.aiLogger and the run's cost roll-up
   // executor,   // optional ActivityExecutor port - defaults to in-process; inject to run stages on remote workers (see 11-remote-activity-workers.md)
-  // idempotencyStaleInProgressMs: 10 * 60 * 1000, // optional (v0.11+) - default 10 min; TTL before a stuck `in_progress` idempotency key can be reclaimed
-  // spillThresholdBytes: 65_536, // optional (1.0) - step results above it go to blobStore (see 15-large-payloads.md)
+  // idempotencyStaleInProgressMs: 10 * 60 * 1000, // optional - default 10 min; TTL before a stuck `in_progress` idempotency key can be reclaimed
+  // spillThresholdBytes: 65_536, // optional - step results above it go to blobStore (see 15-large-payloads.md)
 });
 
 // Dispatch typed commands
@@ -316,17 +297,17 @@ const host = createNodeHost({
   workerId: "worker-1",
   orchestrationIntervalMs: 10_000,
   jobPollIntervalMs: 1_000,
-  staleLeaseThresholdMs: 300_000,   // default as of v0.11 (was 60_000)
-  jobAbsoluteTimeoutMs: 3_600_000,  // 1.0: fallback absolute cap (default 1h, 0 for no fallback)
-  jobHeartbeatIntervalMs: 60_000,   // v0.11+: heartbeat a job's lease while it executes; 1.0: also feeds ctx.abortSignal
-  // retention: { olderThanMs: 30 * 24 * 60 * 60 * 1000 }, // 1.0: run.purge on every tick (off by default)
-  // serves: "all",                 // 1.0: disable definition-version filtering (default: derived from the registry)
+  staleLeaseThresholdMs: 300_000,   // 5 minutes
+  jobAbsoluteTimeoutMs: 3_600_000,  // fallback absolute cap (default 1h, 0 for no fallback)
+  jobHeartbeatIntervalMs: 60_000,   // Renew the lease and check for cancellation
+  // retention: { olderThanMs: 30 * 24 * 60 * 60 * 1000 }, // run.purge on every tick (off by default)
+  // serves: "all",                 // disable definition-version filtering (default: derived from the registry)
 });
 
-await host.start();   // Starts polling loops + signal handlers
-await host.stop();    // Graceful shutdown (waits for the in-flight job, then a final outbox.flush)
-host.getStats();      // { workerId, jobsProcessed, orchestrationTicks, isRunning, uptimeMs, eventSink }
-host.wake();          // Look for work now (idle wait + tick); wire it to a Postgres LISTEN on "workflow_engine_runs" (references/03-runtime-setup.md)
+await host.start();
+host.wake();          // Call on a PostgreSQL workflow_engine_runs notification.
+host.getStats();      // Inspect a running host.
+await host.stop();    // At shutdown, wait for the in-flight job and final outbox flush.
 ```
 
 ### Serverless Host
@@ -347,49 +328,28 @@ const host = createServerlessHost({
   jobTransport,
   workerId: "my-worker",
   // Optional tuning (same defaults as Node host)
-  staleLeaseThresholdMs: 300_000,   // default as of v0.11 (was 60_000)
-  jobAbsoluteTimeoutMs: 3_600_000,  // 1.0: fallback absolute cap (default 1h, 0 for no fallback)
-  jobHeartbeatIntervalMs: 60_000,   // v0.11+
+  staleLeaseThresholdMs: 300_000,   // 5 minutes
+  jobAbsoluteTimeoutMs: 3_600_000,  // fallback absolute cap (default 1h, 0 for no fallback)
+  jobHeartbeatIntervalMs: 60_000,   // Renew the lease and check for cancellation
   maxClaimsPerTick: 10,
   maxSuspendedChecksPerTick: 10,
   maxOutboxFlushPerTick: 100,
-  flushOutboxAfterJob: true,        // 1.0: publish outbox events right after handleJob settles (bounded by outboxFlushTimeoutMs, 5_000)
+  flushOutboxAfterJob: true,        // publish outbox events right after handleJob settles (bounded by outboxFlushTimeoutMs, 5_000)
   // retention: { olderThanMs: ... }, serves: "all" — as on the Node host
 });
 ```
 
 #### `handleJob(msg: JobMessage): Promise<JobResult>`
 
-Execute a single pre-dequeued job. Consumers wire platform-specific ack/retry around the result.
+Pass the complete `JobMessage` to `host.handleJob`. Preserve the original attempt, retry policy and lease fields. When reading JSON, convert the serialized `startedAt` back to a `Date`.
+
+The built-in transports enqueue retries in `fail()`. Acknowledge the original message after the call settles. For a push transport where the consumer owns retries, use the result to decide whether to retry or acknowledge.
 
 ```typescript
-// JobMessage shape (matches queue message body)
-interface JobMessage {
-  jobId: string;
-  workflowRunId: string;
-  workflowId: string;
-  stageId: string;
-  attempt: number;
-  maxAttempts?: number;
-  payload: Record<string, unknown>;
-}
-
-// JobResult
-interface JobResult {
-  outcome: "completed" | "suspended" | "failed";
-  error?: string;
-  dead?: boolean;          // orphan or malformed message: failed and acknowledged, nothing ran
-  willRetry?: boolean;     // stage left PENDING with attempts remaining — the job must run again
-  attempt?: number;
-  maxAttempts?: number;
-  retryDelayMs?: number;   // backoff before the retry (2^attempt seconds) when willRetry
-}
-
-const result = await host.handleJob(msg);
-// Built-in transports re-enqueue a retry from fail(jobId, error, true) themselves, so ack;
-// a push transport whose fail() cannot re-enqueue retries the message itself after retryDelayMs.
-if (result.willRetry) msg.retry({ delaySeconds: result.retryDelayMs! / 1000 });
-else msg.ack();
+// Only for a push transport whose fail() does not enqueue a retry.
+const result = await host.handleJob(jobMessage);
+if (result.willRetry) message.retry({ delaySeconds: Math.ceil(result.retryDelayMs! / 1000) });
+else message.ack();
 ```
 
 #### `processAvailableJobs(opts?): Promise<ProcessJobsResult>`
@@ -419,7 +379,7 @@ Run a stage's `execute()` on a **separate, credential-free machine** (no databas
 Two wiring models:
 
 - **Proxy stage** (recommended for long stages): `defineRemoteStage(realStage, transport, opts?)` suspends immediately (releasing the kernel job lease) and resumes when the worker reports.
-- **`ActivityExecutor` port** (short stages / in-core routing): inject `createRemoteExecutor(transport)` — or `createRoutingExecutor({ remote, remoteStageIds })` to route only specific stages — via `createKernel({ executor })`. Backward-compatible: the default `createLocalExecutor()` is byte-for-byte the in-process behavior.
+- **`ActivityExecutor` port** (short stages / in-core routing): inject `createRemoteExecutor(transport)` — or `createRoutingExecutor({ remote, remoteStageIds })` to route only specific stages — via `createKernel({ executor })`. The default `createLocalExecutor()` runs stages in process.
 
 ```typescript
 import { defineRemoteStage } from "@bratsos/workflow-engine-host-remote";
@@ -474,13 +434,11 @@ await kernel.annotations.attach(runId, {
   idempotencyKey: "review-2026-05-24-alice",
 });
 
-// Query — flat key namespace, indexed
-await kernel.annotations.list(runId);
-await kernel.annotations.list(runId, { keyPrefix: "decision." });
-await kernel.annotations.list(runId, { actorId: "triage-v3" });
+// Limit the result and filter by the keys the caller needs.
+const decisions = await kernel.annotations.list(runId, { keyPrefix: "decision.", limit: 50 });
 ```
 
-Annotations replace the deprecated `WorkflowRun.metadata` column. Existing `metadata` is automatically surfaced as `legacy.metadata.*` virtual rows when consumers call `kernel.annotations.list()` (no dual-write, lazy synthesis). See [`references/10-annotations.md`](references/10-annotations.md) for the full API and conventions catalog.
+Each attribute produces a row carrying the shared payload. Use a reference for large evidence. See [annotations](references/10-annotations.md) for filters, write semantics and conventions.
 
 ## AI Integration & Cost Tracking
 
@@ -488,19 +446,19 @@ Inside a stage use `ctx.ai` (an `AIHelper` scoped to `workflow.<runId>.stage.<st
 
 ```typescript
 const ai = createAIHelper(
-  `workflow.${ctx.workflowRunId}.stage.${ctx.stageId}`,
+  `workflow.${workflowRunId}.stage.${stageId}`,
   aiCallLogger,
 );
 
 const { text, cost } = await ai.generateText("gemini-2.5-flash", prompt);
 const { object } = await ai.generateObject("gemini-2.5-flash", prompt, schema);
 const { embedding } = await ai.embed("text-embedding-004", ["text1"], { dimensions: 768 });
-// generateText/generateObject/streamText options also accept maxRetries / abortSignal (v0.11+)
+// generateText/generateObject/streamText options also accept maxRetries / abortSignal
 // OpenRouter embedding models (OpenAI, Cohere, etc.)
-const { embedding } = await ai.embed("openai/text-embedding-3-small", ["text1"]);
+const { embedding: openAIEmbedding } = await ai.embed("openai/text-embedding-3-small", ["text1"]);
 
 // Provider-specific options passthrough (Voyage, Cohere, etc.)
-const { embedding } = await ai.embed("voyage-4-large", ["text1"], {
+const { embedding: voyageEmbedding } = await ai.embed("voyage-4-large", ["text1"], {
   providerOptions: { voyage: { outputDimension: 512, inputType: "document" } },
 });
 
@@ -531,6 +489,8 @@ const handle = await batch.submit([{ id: "1", prompt: "Summarize..." }]);
 
 ## Persistence Setup
 
+For slow queries or high database load, use [Database performance](references/17-database-performance.md) to check query plans, pool waits, polling frequency, payload size and write cost.
+
 ### Pick the path for the project's Prisma major
 
 Read the project's `package.json` before writing persistence code, then follow [05-persistence-setup.md](references/05-persistence-setup.md) for the matching row:
@@ -539,17 +499,17 @@ Read the project's `package.json` before writing persistence code, then follow [
 |---|---|
 | `@prisma/client` 7 + `@prisma/adapter-pg` (default, PostgreSQL) | Copy the models from `prisma/schema.prisma`; URL in `prisma.config.ts`; `new PrismaClient({ adapter: new PrismaPg(...) })`; `prisma migrate dev` + `prisma generate`. |
 | `@prisma/client` 7 + `@prisma/adapter-better-sqlite3` (SQLite) | Convert the full shipped schema for SQLite, use `prisma.config.ts`, then `new PrismaClient({ adapter: new PrismaBetterSqlite3({ url }) })`. |
-| `@prisma/client` 6 | PostgreSQL uses the shipped schema with `url = env("DATABASE_URL")` and `new PrismaClient()`. SQLite uses the converted schema and native client with `connection_limit=1`. Prisma 6 gets only security patches until 2026-11-19: for a new project, use 7. |
-| `@prisma/orm-postgres` or `@prisma/orm-sqlite` + `prisma` 8 (no `@prisma/client`) | Use ES modules and `skipLibCheck: true`. For `prisma@8.0.1`, choose `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access). Run `node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres` or use `sqlite` to print the contract. Merge it into the project contract and run `prisma contract emit`. Use `prisma db init` only for a fresh database. Wrap the runtime with `fromPrisma8(db)`. For a caller’s transaction use `fromPrisma8(tx, { contract: db.contract })`. See [Prisma 8 setup](references/05-persistence-setup.md#prisma-8) for the pinned RC versions and their separate contract files. |
+| `@prisma/client` 6 | PostgreSQL uses the shipped schema with `url = env("DATABASE_URL")` and `new PrismaClient()`. SQLite uses the converted schema and native client with `connection_limit=1`. |
+| `@prisma/orm-postgres` or `@prisma/orm-sqlite` + `prisma` 8 (no `@prisma/client`) | Use ES modules and `skipLibCheck: true`. For `prisma@8.0.1`, choose `@prisma/orm-postgres@8.0.1` or `@prisma/orm-sqlite@8.0.1-ea.0` (Early Access). Run `node node_modules/@bratsos/workflow-engine/prisma/render-contract.mjs postgres` or use `sqlite` to print the contract. Merge it into the project contract and run `prisma contract emit`. Reserve `prisma db init` for an empty database. Wrap the runtime with `fromPrisma8(db)`. For a caller’s transaction use `fromPrisma8(tx, { contract: db.contract })`. See [Prisma 8 setup](references/05-persistence-setup.md#prisma-8) for the pinned RC versions and their separate contract files. |
 
-Prisma 8 SQLite is tested and supported on Node.js 22.20+, 24.11+ or 26+ (the Prisma 8 CLI itself declares `^22.18.0 || ^24.11.0 || >=26.0.0`); the engine's general Node.js minimum remains 22.11. Keep one process per SQLite file. The Prisma 8 SQLite wrapper serializes engine writes through one root client, while root reads remain available; direct `db.transaction(...)` calls bypass that queue. SQLite has no PostgreSQL `statement_timeout`, so the console cannot cancel a running SQLite query with `statementTimeoutMs`.
+Prisma 8 SQLite is tested and supported on Node.js 22.20+, 24.11+ or 26+ (the Prisma 8 CLI itself declares `^22.18.0 || ^24.11.0 || >=26.0.0`); the engine's general Node.js minimum remains 22.11. Keep one process per SQLite file. Reuse one Prisma 8 SQLite wrapper. It serializes engine writes and may briefly hold root reads during writes and commit. Direct `db.transaction(...)` calls bypass that queue. Use the transaction client for reads that need its uncommitted changes. SQLite has no PostgreSQL `statement_timeout`, so the console cannot cancel a running SQLite query with `statementTimeoutMs`.
 
-SQLite works on Prisma 6, 7 and 8. For Prisma 6/7 use the complete shipped-schema conversion, exact installs and real client setup in [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8): Prisma 6.19.3 uses `connection_limit=1`, while Prisma 7.10.1 uses `@prisma/adapter-better-sqlite3`. Create fresh Prisma 8 files with `prisma db init` after emitting the SQLite contract. Pass `{ databaseType: "sqlite" }` to SQLite-aware factories. For an existing SQLite file, follow the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors). On Prisma 8, `workflow-console --database-url` still needs `@prisma/client`; use `--config` and `createPrismaConsoleReadPort(fromPrisma8(db), { databaseType: "sqlite" })` for SQLite. `npx prisma` with no local `prisma` runs Prisma 8, so in a 6 or 7 project confirm `prisma` is installed locally first. Prisma 8 has no `generate`, `migrate dev` or `db push`.
+SQLite works on Prisma 6, 7 and 8. For Prisma 6/7 use the complete shipped-schema conversion, exact installs and real client setup in [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8): Prisma 6.19.3 uses `connection_limit=1`, while Prisma 7.10.1 uses `@prisma/adapter-better-sqlite3`. Pass `{ databaseType: "sqlite" }` to SQLite-aware factories. Before changing the Prisma major for a SQLite file, follow the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors). On Prisma 8, `workflow-console --database-url` needs `@prisma/client`; use `--config` and `createPrismaConsoleReadPort(fromPrisma8(db), { databaseType: "sqlite" })` for SQLite. `npx prisma` with no local `prisma` runs Prisma 8, so in a 6 or 7 project confirm `prisma` is installed locally first. Prisma 8 has no `generate`, `migrate dev` or `db push`.
 
-### Required Prisma Models (ALL are required)
+### Prisma models
 
 Use the complete `prisma/schema.prisma` on Prisma 6 and 7. On Prisma 8 use the contract that matches the target and CLI version in [Prisma 8 setup](references/05-persistence-setup.md#prisma-8). The required models follow.
-WorkflowRun, WorkflowDefinition, WorkflowStage, WorkflowStep, WorkflowLog, WorkflowArtifact, AICall, WorkflowAnnotation, JobQueue, OutboxEvent, IdempotencyKey. `WorkflowBlob` is optional (only for `createPrismaBlobStore`). `sql/enqueue.sql` (the `workflow_engine_enqueue` function) is optional and applied by your own migration.
+WorkflowRun, WorkflowStage, WorkflowStep, WorkflowLog, WorkflowArtifact, AICall, WorkflowAnnotation, JobQueue, OutboxEvent, IdempotencyKey. Include WorkflowDefinition for definition pinning. `WorkflowBlob` is optional (only for `createPrismaBlobStore`). `sql/enqueue.sql` (the `workflow_engine_enqueue` function) is optional and applied by your own migration.
 
 ### Create Persistence
 
@@ -557,84 +517,58 @@ WorkflowRun, WorkflowDefinition, WorkflowStage, WorkflowStep, WorkflowLog, Workf
 import {
   createPrismaWorkflowPersistence,
   createPrismaJobQueue,
+  createPrismaStepLedger,
+  createPrismaBlobStore,
   createPrismaAICallLogger,
 } from "@bratsos/workflow-engine/persistence/prisma";
 
-// `prisma`: the project's Prisma 6 or 7 client, or `fromPrisma8(db)` on Prisma 8
-const persistence = createPrismaWorkflowPersistence(prisma);
-const jobQueue = createPrismaJobQueue(prisma);
-const aiCallLogger = createPrismaAICallLogger(prisma);
-const stepLedger = createPrismaStepLedger(prisma); // durable steps (workflow_steps)
-
-// SQLite (Prisma 6, 7 or 8) - pass databaseType to SQLite-aware factories
-const persistence = createPrismaWorkflowPersistence(prisma, { databaseType: "sqlite" });
-const jobQueue = createPrismaJobQueue(prisma, { databaseType: "sqlite" });
-const aiCallLogger = createPrismaAICallLogger(prisma, { databaseType: "sqlite" });
+// Share one client or fromPrisma8(db) wrapper. Set databaseType to "sqlite" for SQLite.
+const options = { databaseType: "postgresql" } as const;
+const persistence = createPrismaWorkflowPersistence(prisma, options);
+const jobQueue = createPrismaJobQueue(prisma, options);
+const aiCallLogger = createPrismaAICallLogger(prisma, options);
+const stepLedger = createPrismaStepLedger(prisma, options);
+const blobStore = createPrismaBlobStore(prisma, options); // with WorkflowBlob
 ```
 
 ## Testing
 
-The quickest path is `createTestHarness` (1.0): an in-memory kernel plus the drive loop, with `harness.run(workflowId, input)`, `harness.mockAi`, `harness.steps.mockResult/mockError/mockTimeout/skipSleeps` and `harness.cancel` — see [07-testing-patterns.md](references/07-testing-patterns.md). The hand-wired form:
+Use [the in-memory test harness](references/07-testing-patterns.md) to run workflows through the same job and maintenance helpers as a host.
 
 ```typescript
-// In-memory persistence and job queue
-import {
-  InMemoryWorkflowPersistence,
-  InMemoryJobQueue,
-  InMemoryAICallLogger,
-} from "@bratsos/workflow-engine/testing";
+import { createTestHarness } from "@bratsos/workflow-engine/testing";
 
-// Kernel-specific test adapters
-import {
-  FakeClock,
-  InMemoryBlobStore,
-  CollectingEventSink,
-} from "@bratsos/workflow-engine/kernel/testing";
-
-// Create kernel with all in-memory adapters
-const persistence = new InMemoryWorkflowPersistence();
-const jobQueue = new InMemoryJobQueue();
-const kernel = createKernel({
-  persistence,
-  blobStore: new InMemoryBlobStore(),
-  jobTransport: jobQueue,
-  eventSink: new CollectingEventSink(),
-  clock: new FakeClock(),
-  registry: { getWorkflow: (id) => workflows.get(id) },
-});
-
-// Test a full workflow lifecycle
-await kernel.dispatch({ type: "run.create", idempotencyKey: "test", workflowId: "my-wf", input: {} });
-await kernel.dispatch({ type: "run.claimPending", workerId: "test-worker" });
-const job = await jobQueue.dequeue();
-await kernel.dispatch({ type: "job.execute", workflowRunId: job.workflowRunId, workflowId: job.workflowId, stageId: job.stageId, attempt: job.attempt, maxAttempts: job.maxAttempts, config: {} });
-await kernel.dispatch({ type: "run.transition", workflowRunId: job.workflowRunId });
+const harness = createTestHarness({ workflows: [workflow] });
+const result = await harness.run("my-workflow", { data: "hello" });
+expect(result.status).toBe("COMPLETED");
+expect(result.output).toEqual({ result: "HELLO" });
 ```
 
-A custom host passes the job's `attempt` and `maxAttempts` to `job.execute`, as above (or calls `executeJobWithHeartbeat`, which does). With `attempt` the kernel knows the dispatch is a delivered job: a retryable failure with attempts left is a pending retry, and a redelivery that finds its stage already `FAILED` ends with the stored error without running a step. A dispatch without `attempt` is treated as an explicit rerun of a `FAILED` stage: it resets the stage's ledger and starts it again.
+For manual host tests use `executeJobWithHeartbeat` with the original dequeued job. The kernel uses the delivery’s `attempt` and `maxAttempts` to distinguish a retry from an explicit rerun.
 
 For [custom queues and persistence](references/05-persistence-setup.md), preserve the job ID filter on cancellation, advance the claim timestamp after deferral and honor `canReplay` on stored results. [Custom remote broker stores](references/11-remote-activity-workers.md#custom-broker-stores) need atomic `compareAndSet` writes.
 
-Implementing a custom `WorkflowPersistence`/`JobQueue`/`AICallLogger`/`StepLedger` adapter? Validate it with the exported conformance suites (v0.11+) instead of hand-rolling parity tests — see [07-testing-patterns.md](references/07-testing-patterns.md#conformance-suites-for-custom-adapters-v011).
+Implementing a custom `WorkflowPersistence`/`JobQueue`/`AICallLogger`/`StepLedger` adapter? Validate it with the exported conformance suites instead of hand-rolling parity tests — see [07-testing-patterns.md](references/07-testing-patterns.md#conformance-suites-for-custom-adapters).
 
 ## Reference Files
 
-- [01-stage-definitions.md](references/01-stage-definitions.md) - Complete stage API (`defineStage`, the stage context, result shapes, the legacy async-batch mode)
+- [01-stage-definitions.md](references/01-stage-definitions.md) - Complete stage API (`defineStage`, the stage context, result shapes, the async-batch mode)
 - [02-workflow-builder.md](references/02-workflow-builder.md) - `defineWorkflow` / WorkflowBuilder patterns, `.version()`, type inference
 - [03-runtime-setup.md](references/03-runtime-setup.md) - Kernel & host configuration, job-lease tiers, degraded event sink
 - [04-ai-integration.md](references/04-ai-integration.md) - AI helper methods
 - [05-persistence-setup.md](references/05-persistence-setup.md) - Database setup
-- [06-async-batch-stages.md](references/06-async-batch-stages.md) - Batch AI operations and the legacy async-batch stage mode
+- [06-async-batch-stages.md](references/06-async-batch-stages.md) - Batch AI operations and the async-batch stage mode
 - [07-testing-patterns.md](references/07-testing-patterns.md) - `createTestHarness`, step mocks, conformance suites, testing with the kernel
 - [08-common-patterns.md](references/08-common-patterns.md) - Kernel patterns & best practices
 - [09-troubleshooting.md](references/09-troubleshooting.md) - Debugging stuck runs, P2002 errors, ghost jobs
 - [10-annotations.md](references/10-annotations.md) - First-class provenance surface: `ctx.annotate`, `kernel.annotations.*`, conventions catalog
 - [11-remote-activity-workers.md](references/11-remote-activity-workers.md) - Credential-free remote workers: `defineRemoteStage`, broker, worker SDK, HTTP transport, S3/R2 artifacts, `ActivityExecutor` port
-- [12-durable-steps.md](references/12-durable-steps.md) - Durable steps (`ctx.step.run/waitFor/waitForSignal/sleep`), determinism rules, `DuplicateStepKeyError`, `step.externalKey`/`onReclaim`, `ctx.step.ai.*` and `ai.map` policies, `ctx.ai` injection, adapter seam and timeouts, the builder-first `defineWorkflow().stage()` API, migrating async-batch stages to steps
+- [12-durable-steps.md](references/12-durable-steps.md) - Durable steps (`ctx.step.run/waitFor/waitForSignal/sleep`), determinism rules, `DuplicateStepKeyError`, `step.externalKey`/`onReclaim`, `ctx.step.ai.*` and `ai.map` policies, `ctx.ai` injection, adapter seam and timeouts, the builder-first `defineWorkflow().stage()` API
 - [13-definition-versioning.md](references/13-definition-versioning.md) - `.version()` and the derived structural hash, the `workflow_definitions` snapshot, version-filtered claiming (`serves`, `ghostReason: "version"`), `run.listVersions`, and shadowing a candidate build against live runs
-- [14-redrive.md](references/14-redrive.md) - `run.redrive`'s retry / restart / rerun modes, re-pinning onto another definition version, the preserved `run.supersededAttempt`, and migrating off the deprecated `run.rerunFrom`
+- [14-redrive.md](references/14-redrive.md) - `run.redrive`'s retry / restart / rerun modes, re-pinning onto another definition version, the preserved `run.supersededAttempt`
 - [15-large-payloads.md](references/15-large-payloads.md) - The claim check: automatic step-result spilling, opt-in job-payload spilling, `spillThresholdBytes`, and what is deliberately not spilled
 - [16-operational-console.md](references/16-operational-console.md) - `@bratsos/workflow-engine-console`: mounting the handler, the deny-by-default action vocabulary, `ConsoleReadPort`, query timeouts, and the dev CLI
+- [17-database-performance.md](references/17-database-performance.md) - Query indexes, batching, polling, retention, workload measurement and custom adapter checks
 
 ## Key Principles
 
@@ -643,7 +577,7 @@ Implementing a custom `WorkflowPersistence`/`JobQueue`/`AICallLogger`/`StepLedge
 3. **Environment-Agnostic**: The kernel runs independently of host timers and process signals
 4. **Context Access**: Use `ctx.require()` and `ctx.optional()` for type-safe stage output access
 5. **Transactional Outbox**: Events are delivered at least once while retries remain. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate using the outbox `eventId` supplied to the sink or plugin. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Order is decided at claim time. A replayed dead letter is delivered after later events of its run already claimed or published before replay. After replay, later unclaimed events wait behind it. Failures exhaust the retry budget and move the event to the DLQ; `plugin.replayDLQ` makes it eligible again. The engine’s progress never depends on the sink. After age-based `run.purge`, a flush skips a live claim until it completes or expires, skips published rows, and skips dead letters until replay. Targeted purge deletes all outbox rows of erased runs. `engine.prune` deletes old published rows of terminal runs. Events commit with their state change; see 03-runtime-setup.md for claim expiry and ordering.
-6. **Idempotency**: `run.create`, `job.execute`, `run.redrive` and `run.rerunFrom` replay cached results by key. A version refusal releases the key for the matching host. A concurrent same-key dispatch throws `IdempotencyInProgressError`. A key stuck `in_progress` past `KernelConfig.idempotencyStaleInProgressMs` (default 10 min, v0.11+) can be reclaimed
+6. **Idempotency**: `run.create`, `job.execute` and `run.redrive` replay cached results by key. A version refusal releases the key for the matching host. A concurrent same-key dispatch throws `IdempotencyInProgressError`. A key stuck `in_progress` past `KernelConfig.idempotencyStaleInProgressMs` (default 10 min) can be reclaimed
 7. **Authoritative Cancellation**: `run.cancel` cascades to stages + jobs and aborts `ctx.abortSignal` in the executing body (via the host's `job.heartbeat`). Ghost jobs (running against non-RUNNING runs) are reported with `ghost: true` and a `ghostReason`: `"orphan"` is discarded, `"race"` and `"version"` are re-delivered
 8. **Self-Healing**: Stage creation is idempotent (upsert), orchestration steps are isolated, stuck runs are automatically reaped
 9. **Cost Tracking**: All AI calls automatically track tokens and costs

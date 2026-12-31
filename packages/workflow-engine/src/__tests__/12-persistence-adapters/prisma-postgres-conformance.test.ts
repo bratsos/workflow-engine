@@ -195,6 +195,27 @@ if (!DATABASE_URL) {
         await seedStageRecords([stageRecordId]);
       });
 
+      it("clears a stage against a keep list above the client's bind limit", async () => {
+        for (const [seq, stepId] of ["keep_'雪", "drop"].entries()) {
+          await ledger.claim({
+            stageRecordId,
+            stepId,
+            seq,
+            kind: "run",
+            status: "completed",
+            attempt: 1,
+            leaseExpiresAt: null,
+            deadlineAt: null,
+          });
+        }
+        const keep = Array.from({ length: 40_000 }, (_, i) => `missing-${i}`);
+        keep.push("keep_'雪");
+        await ledger.clearExcept!(stageRecordId, keep);
+        expect(
+          (await ledger.list(stageRecordId)).map((row) => row.stepId),
+        ).toEqual(["keep_'雪"]);
+      });
+
       it("round-trips the external key written before the body runs", async () => {
         const externalKey = deriveStepExternalKey(stageRecordId, "submit");
         const claimed = await ledger.claim({
@@ -3699,6 +3720,27 @@ if (!DATABASE_URL) {
           expect(await blobs()).toEqual([X, Y]);
         });
 
+        it("projects writes and returns only the rows inserted or changed", async () => {
+          const select = { id: true };
+          expect(
+            await prisma.workflowRun.create({ data: run("n"), select }),
+          ).toEqual({ id: "n" });
+          expect(
+            await prisma.workflowRun.createManyAndReturn({
+              data: [run("n"), run("o")],
+              skipDuplicates: true,
+              select,
+            }),
+          ).toEqual([{ id: "o" }]);
+          expect(
+            await prisma.workflowRun.updateManyAndReturn({
+              where: { id: "n" },
+              data: { priority: 11 },
+              select: { id: true, priority: true },
+            }),
+          ).toEqual([{ id: "n", priority: 11 }]);
+        });
+
         // 6 and 7 accept these. 6 counts no rows for an empty updateMany and 7
         // counts the rows matched, so there is no one result to match; the
         // rest have no adapter caller, so the bridge rejects them.
@@ -3795,14 +3837,6 @@ if (!DATABASE_URL) {
                     ...blobStage,
                   },
                   update: { version: 9 },
-                }),
-            ],
-            [
-              "create with select",
-              () =>
-                prisma.workflowRun.create({
-                  data: run("n"),
-                  select: { id: true },
                 }),
             ],
             [

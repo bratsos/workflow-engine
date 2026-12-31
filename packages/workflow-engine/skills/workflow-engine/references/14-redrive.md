@@ -1,6 +1,6 @@
 # Retry, Restart and Rerun: `run.redrive`
 
-When a workflow run terminates unsuccessfully, recovery requires resuming execution from an appropriate point without destroying the diagnostic evidence of what failed. Rather than exposing disjoint commands for different restart patterns, `run.redrive` unifies retry, restart, and stage-specific rerun into a single transactional operation while supporting definition version migration. This reference covers the redrive command contract, execution lifecycle, attempt preservation via run annotations, what happens to the durable step ledger, definition re-pinning, and migration from the deprecated `run.rerunFrom` command.
+Use `run.redrive` to retry, restart or resume a terminal workflow run at a chosen stage. The command keeps the run ID, archives superseded attempts and can re-pin the run to a different definition.
 
 ## Command modes: retry, restart and rerun
 
@@ -63,7 +63,7 @@ interface RunRedriveResult {
 - `supersededStages`: Array of stage identifiers whose records were superseded and archived: the resumed execution group's records, which are reopened in place, and every record in a later group, which is deleted. A restart (`from: { kind: "start" }`) deletes them all.
 - `redriveCount`: The updated total redrive count for this run.
 - `definitionVersion`: The definition version pinned to the run following the redrive.
-- `batches`: Provider batches this redrive did not hand to an ordinary replay. A submit step a `run.cancel` sweep holds is `held` (with `heldUntil`). A batch whose cancel was asked for on a step this redrive deletes (a sweep held the step, or recorded a cancel on it), or that a step owes a cancel (`cancelOwed`), is cancelled after the commit and reported with the provider's answer; one that was not cancelled carries an `error` and is named in a WARN on the run: cancel it at the provider. On a `CANCELLED` run, every batch of a stage record the redrive deletes whose stage had not completed (engine-owned submit refs, legacy `suspendedState` refs) is cancelled the same way unless recorded as cancelled, since a sweep still running may record its cancel after the redrive read the row. Before the commit a WARN on the run names every batch the redrive will cancel, and one line per batch follows with its outcome: a batch with no outcome line was not answered (the redrive stopped), so cancel it at the provider. On a run that was not cancelled, a deleted step with batches and no recorded cancel is abandoned, as before. Absent when there is nothing to report.
+- `batches`: Provider batches this redrive did not hand to an ordinary replay. A submit step a `run.cancel` sweep holds is `held` (with `heldUntil`). A batch whose cancel was asked for on a step this redrive deletes (a sweep held the step, or recorded a cancel on it), or that a step owes a cancel (`cancelOwed`), is cancelled after the commit and reported with the provider's answer; one that was not cancelled carries an `error` and is named in a WARN on the run: cancel it at the provider. On a `CANCELLED` run, every batch of a stage record the redrive deletes whose stage had not completed (engine-owned submit refs, `suspendedState` refs) is cancelled the same way unless recorded as cancelled, since a sweep still running may record its cancel after the redrive read the row. Before the commit a WARN on the run names every batch the redrive will cancel, and one line per batch follows with its outcome: a batch with no outcome line was not answered (the redrive stopped), so cancel it at the provider. On a run that was not cancelled, a deleted step with batches and no recorded cancel is abandoned, as before. Absent when there is nothing to report.
 
 ## Run identity and execution lifecycle
 
@@ -91,8 +91,6 @@ console.log(result.supersededStages);  // ["summarise", "publish"]
 ```
 
 ## Attempt preservation via annotations
-
-Older recovery implementations (`run.rerunFrom`) deleted failed stage records outright, erasing the error messages, metrics, and timings of the failure being retried.
 
 `run.redrive` archives every stage record it supersedes — reopened or deleted — as a stage-scoped annotation before touching it. The archival write occurs in the exact same database transaction as the stage update or deletion, ensuring that if the transaction rolls back, the archive rolls back with it.
 
@@ -149,27 +147,18 @@ const attempts = await kernel.annotations.list(workflowRunId, {
 });
 
 for (const record of attempts) {
-  console.log(`Stage ${record.scopeId} attempt ${record.attempt} failed with:`);
-  console.log((record.payload as any).errorMessage);
+  const payload = record.payload as SupersededAttemptPayload;
+  console.log(record.scopeId, record.attempt, payload.status, payload.errorMessage);
 }
 ```
 
-### Rationale and rejected alternatives
+### Querying archived attempts
 
-Archiving superseded attempts into the annotation system relies on existing engine guarantees:
-
-- Annotations survive stage deletion because the database foreign key from `workflow_annotations.workflowStageRecordId` to `workflow_stages.id` specifies `onDelete: SetNull`.
-- Annotations already carry an `attempt` column, allowing queries to filter across distinct execution generations.
-- Annotations provide an indexed query surface (`kernel.annotations.list`) with multi-attribute filtering.
-
-Two alternative storage strategies were considered and rejected:
-
-1. **Relaxing the unique constraint on `workflow_stages`**: Removing `@@unique([workflowRunId, stageId])` to allow multiple rows for the same stage was rejected. Core kernel operations, pollers, and activity workers rely on `persistence.getStage(runId, stageId)` returning a single current row. Allowing multiple rows would introduce nondeterminism and require rewriting every stage query across the engine.
-2. **Introducing a separate `workflow_stage_attempts` table**: Creating a dedicated table was rejected as redundant. Annotations already provide transactional writes, lifecycle decoupling via `SetNull`, and rich query APIs. A separate table would duplicate existing schema infrastructure without adding operational capability.
+Keep the unique `(workflowRunId, stageId)` key for the current stage. Archived attempts remain queryable because the annotation’s optional `workflowStageRecordId` foreign key uses `onDelete: SetNull`. Filter by run and annotation key and add `attempt` or stage scope when investigating a specific execution.
 
 ## Step ledger reclamation
 
-Durable step rows in `workflow_steps` are keyed by `stageRecordId` — the primary key of the stage record, not a foreign key to it — and a step's external key is derived from that same id. What a redrive does to a stage's ledger therefore follows from what it does to the record.
+The reference Prisma schema keys each step by `(stageRecordId, stepId)`. `stageRecordId` references `workflow_stages.id` with `onDelete: Cascade`. The stage record ID also contributes to the step’s external key. Reopening a record preserves that identity.
 
 ### A reopened record keeps its progress
 
@@ -183,11 +172,11 @@ A ledger without `clearExcept` cannot keep some rows and drop others. When anyth
 
 ### A deleted record loses its ledger
 
-For `start`, and for every record in a group after the target, the record is deleted and its ledger is cleared via `stepLedger.clear(stage.id)` in the `_postCommit` phase of `handleRunRedrive`. If those rows were preserved, no future replay could ever read them, because the id they are keyed by names a record that no longer exists; leaving them would only grow `workflow_steps`. Before the delete, every row naming an external effect is recorded as `abandonedSteps` on the stage's `run.supersededAttempt` annotation and in a `WARN` log on the run, so a batch a provider is still billing stays findable by its key.
+For `start` and for groups after the target, redrive archives external effects as `abandonedSteps` and writes a warning before deleting the stage. Its version check protects the run update, and the same transaction releases the deleted records’ signal wake keys. The reference schema cascades deletion to step rows. After commit, `stepLedger.clear(stage.id)` also cleans up external ledgers and spilled results.
 
-The ledger writes happen after the commit in every case, because the ledger takes no part in the database transaction; the decision of what to keep is made before it, so the archive and the log describe exactly what the post-commit step drops.
+Let the kernel own the redrive transaction. A caller-owned transaction may still roll back after the kernel has cleared external state. On SQLite, post-commit writes on another connection can wait on the caller’s own write lock. If cleanup fails, the redrive may already have committed. Inspect the run and its archived attempts before retrying. External ledger rows and spilled blobs can survive a failed cleanup.
 
-The deleted records' signal wake keys are released in the redrive's transaction, and the run update is fenced on the version whose status the redrive checked, so a run cancelled or redriven meanwhile is refused (`run.rerunFrom` included). Blob cleanup of deleted records runs after the commit and keeps every key an `outputData` points at, the deleted records' and the current records' (read after each stage prefix is listed): a new attempt that completed before the cleanup reached its stage keeps its output, and a caller who rolls back the redrive's transaction keeps the restored records' output. Limits, all also on main: if a deleted record's post-commit ledger clear fails, dispatch rejects after the commit and nothing names that record again, so its external ledger rows and spilled step results stay (the step ledger's own spill cleanup ignores delete errors); output a new attempt writes to a listed key between the listing and that read, keys a stage wrote itself through `ctx.storage`, and a restored record's own storage after a caller rollback can be deleted; the step ledger of a record a caller's rolled-back transaction restores has already been cleared, since the kernel cannot see when a caller's transaction commits; on SQLite, a redrive dispatched on a caller's transaction with Prisma-backed blob or ledger ports on the same database waits in its post-commit step for that transaction's own write lock until the transaction times out.
+Blob cleanup checks deleted and current records’ output references. It cannot protect every concurrent write or arbitrary keys a stage creates through `ctx.storage`. Use distinct keys for concurrent attempts.
 
 ## Redriving onto a different definition version
 
@@ -210,68 +199,11 @@ The `definitionVersion` property controls re-pinning:
 
 - **Omitted**: Keeps the run's existing `definitionVersion`. The host dispatching the redrive must serve this pinned version; if the host serves a different definition, `assertServesRun` throws `DefinitionVersionMismatchError`. Planning a redrive against a different pipeline graph than the host that executes it is invalid.
 - `"latest"`: Re-pins the run to the definition version currently served by the local host build. If this version's snapshot has not yet been persisted, `recordDefinitionVersion` registers it in `workflow_definitions`. This mode rescues runs stranded at versions no longer served by any active worker.
-- **Explicit version string**: Re-pins the run to a specific version (e.g., `"2026-09-04.1"`). The explicit version must already exist in `workflow_definitions` for that `workflowId`; if absent, the command throws an error.
+- **Explicit version string**: Re-pins the run to a specific version (e.g., `"2026-09-04.1"`). The explicit version must already exist in `workflow_definitions` for that `workflowId`. The dispatching host must also serve that version.
 
-## Migration from `run.rerunFrom`
+## Console redrive
 
-The `run.rerunFrom` command is **deprecated**. It remains fully functional for backwards compatibility and shares the underlying implementation of `run.redrive`.
-
-### Delegation and behavior
-
-`handleRunRerunFrom` delegates directly to `handleRunRedrive`:
-
-```typescript
-const result = await handleRunRedrive(
-  {
-    type: "run.redrive",
-    workflowRunId,
-    from: { kind: "stage", stageId: fromStageId },
-    idempotencyKey: command.idempotencyKey,
-  },
-  deps,
-);
-
-return {
-  workflowRunId: result.workflowRunId,
-  fromStageId: result.fromStageId,
-  deletedStages: result.supersededStages,
-  _events: result._events,
-  _postCommit: result._postCommit,
-};
-```
-
-Because it delegates to `run.redrive` with `from: { kind: "stage" }`, `run.rerunFrom` inherits attempt preservation via annotations, the reopened target stage with its kept step ledger, and `redriveCount` tracking. Its return property `deletedStages` returns the exact stage IDs reported by `supersededStages`.
-
-### Differences and restrictions
-
-`run.rerunFrom` enforces a narrower contract than `run.redrive`:
-
-- `run.rerunFrom` strictly rejects runs in `CANCELLED` status, throwing: `Cannot rerun workflow in CANCELLED state. Must be COMPLETED or FAILED.` In contrast, `run.redrive` allows redriving `CANCELLED` runs.
-- `run.rerunFrom` cannot alter the workflow's pinned definition version; it always executes against the existing pinned version.
-
-### Operational tooling notice
-
-The console's `run.rerun` action (`POST /runs/:id/rerun` in `@bratsos/workflow-engine-console`) dispatches `run.redrive`, not `run.rerunFrom`: the request takes `fromStageId` (which becomes `from: { kind: "stage", stageId }`) or a `from` of `{ kind: "lastFailure" | "start" | "stage" }`, plus an optional `definitionVersion` (`"latest"` or a registered version), so a `CANCELLED` run and a run stranded at a version nothing serves are both recoverable from the console. The action name is unchanged, so an existing `authorize` or `onAction` still matches; a custom `ConsoleKernel` that implemented only `run.rerunFrom` must now also accept `run.redrive`. See [16-operational-console.md](./16-operational-console.md).
-
-### Migration snippet
-
-To migrate existing call sites to `run.redrive`:
-
-```typescript
-// Deprecated:
-await kernel.dispatch({
-  type: "run.rerunFrom",
-  workflowRunId,
-  fromStageId: "summarise",
-});
-
-// Replacement:
-await kernel.dispatch({
-  type: "run.redrive",
-  workflowRunId,
-  from: { kind: "stage", stageId: "summarise" },
-});
-```
+The console’s `run.rerun` action dispatches `run.redrive` with a resume point and optional definition version. It supports terminal runs in `COMPLETED`, `FAILED` or `CANCELLED`. See [operational console](16-operational-console.md).
 
 ## Cross-references
 

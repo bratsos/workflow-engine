@@ -5,7 +5,7 @@ title: Annotations
 
 # Annotations (Provenance)
 
-**workflow-engine** (v0.8.0+) features a first-class **Annotations API** for capturing typed, structured, and queryable facts (provenance) about workflow execution. This is particularly useful for auditing AI-orchestrated decisions: capturing *why* an agent chose a path, which prompt/model was used, or recording human approvals.
+Use the **Annotations API** for capturing typed, structured, and queryable facts (provenance) about workflow execution. This is particularly useful for auditing AI-orchestrated decisions: capturing *why* an agent chose a path, which prompt/model was used, or recording human approvals.
 
 ---
 
@@ -17,7 +17,7 @@ Use annotations when you need key-addressable metadata that you want to query ac
 * **Human Approvals**: Recording post-hoc human review and sign-off.
 
 ### Annotations vs. Logs vs. Artifacts
-* **Logs (`ctx.log`)**: Time-ordered, non-indexed strings meant for human debugging.
+* **Logs (`ctx.log`)**: Time-ordered messages for debugging. Use the run and timestamp index to retrieve recent entries.
 * **Artifacts (`ctx.storage`)**: Large, structured objects saved in your BlobStore.
 * **Annotations (`ctx.annotate`)**: Flat, dot-namespaced, indexed key-value attributes stored in the database.
 
@@ -61,7 +61,7 @@ ctx.annotate({
     "decision.alternatives": ["low", "medium", "high"],
     "decision.used_fallback": true,
   },
-  payload: { rawModelResponse: { text: "...", tokens: 100 } }, // rich unindexed blob
+  payload: { responseKey: "triage/123/response.json" }, // reference a large response
 });
 ```
 
@@ -108,17 +108,19 @@ await kernel.annotations.attach(workflowRunId, {
 Retrieve recorded facts via `kernel.annotations.list(runId, filters?)`. All filters are combined with AND logic.
 
 ```typescript
-// Get all annotations for a run, sorted chronologically
-const timeline = await kernel.annotations.list(runId);
+// Get the first 100 annotations in chronological order.
+const timeline = await kernel.annotations.list(runId, { limit: 100 });
 
-// Filter by key prefix (utilizes index for range scanning)
+// Keep the prefix literal and bound the result size.
 const decisions = await kernel.annotations.list(runId, {
   keyPrefix: "decision.",
+  limit: 100,
 });
 
 // Filter by actor
 const agentTrail = await kernel.annotations.list(runId, {
   actorId: "triage-v3",
+  limit: 100,
 });
 ```
 
@@ -159,13 +161,20 @@ The core conventions:
 
 Two keys are written by the engine itself, so operators and dashboards can rely on them:
 
-* **`run.supersededAttempt`** (scope `stage`) — written by `run.redrive` (and the deprecated `run.rerunFrom`) for every stage record it reopens or deletes, carrying the attempt's status, error, timings, metrics, output pointer, whether it was `reopened`, and — when the redrive dropped step rows that named an external effect — `abandonedSteps` with their external keys. See [Retry, Restart and Rerun](./redriving-runs.md#the-failed-attempt-is-preserved).
+* **`run.supersededAttempt`** (scope `stage`) — written by `run.redrive` for every stage record it reopens or deletes, carrying the attempt's status, error, timings, metrics, output pointer, whether it was `reopened`, and — when the redrive dropped step rows that named an external effect — `abandonedSteps` with their external keys. See [Retry, Restart and Rerun](./redriving-runs.md#the-failed-attempt-is-preserved).
 * **`step.outcome-conflict`** — written when two workers recorded an outcome for the same durable step and the second write lost the compare-and-set: the step id, kind, recorded status, attempt and `externalKey`. It reports that the step body ran more than once. See [Durable Steps](./durable-steps.md#when-two-workers-reach-the-same-step).
 
 ---
 
-## Legacy Metadata Migration
+### Query cost
 
-In `v0.8.0+`, the `metadata` column on `WorkflowRun` is deprecated. If you query annotations for runs created before `v0.8.0`, the engine automatically projects existing metadata key-values as virtual annotations prefixed with `legacy.metadata.*` (e.g., `legacy.metadata.tenantId`). No database migrations or dual-writing are required.
+Use an exact `key` when you know it. `keyPrefix` matches a literal prefix,
+including wildcard characters. The database can narrow by run, but using
+an index for the prefix range also depends on the collation and operator.
+See [Database performance](../persistence/database-performance.md). The
+Prisma adapter defaults to 1,000 results. A limit bounds the answer,
+while a time range can also narrow the rows considered.
 
-`keyPrefix` matches a literal prefix. Percent signs, underscores, backslashes and quotes are treated as data, including when combined with other annotation filters and a result limit.
+The kernel can project run metadata as virtual `legacy.metadata.*` annotations
+when no such rows are stored. Filters that exclude those keys avoid a
+metadata read. Use annotations for new facts.

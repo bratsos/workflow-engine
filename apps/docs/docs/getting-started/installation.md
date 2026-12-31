@@ -20,7 +20,7 @@ To install **workflow-engine** and its associated packages, ensure your project 
 
 ## Installing Packages
 
-These pages describe **1.0**, which is published under the npm `alpha` dist-tag as `1.0.0-alpha.x`. A bare `npm install @bratsos/workflow-engine` resolves the `latest` tag, which is still the 0.13 line, so name the tag explicitly. Upgrading from 0.13? Read [Migrating from 0.13 to 1.0](../migrations/migrate-0.13-to-1.0.md) first.
+Use the `alpha` dist-tag for the engine and host packages shown below.
 
 ### 1. Core Engine
 Install `@bratsos/workflow-engine` and `zod`:
@@ -37,7 +37,7 @@ yarn add @bratsos/workflow-engine@alpha zod
 ```
 
 ### 2. Choose Your Host Runtime
-Install the host package that matches your operational environment. The host packages are versioned independently of the engine and have their own `alpha` tag; each release depends on the engine release it was built against. Name the tag: a bare install resolves `latest`, which is still a 0.x host, and brings a second, 0.13 copy of the engine next to yours.
+Install the host package that matches your operational environment. Host packages have their own versions and depend on a specific engine release. Check that the host and your application resolve the same engine version.
 
 * **Node.js Host** (for long-running daemon workers):
   ```bash
@@ -59,7 +59,7 @@ Install the host package that matches your operational environment. The host pac
 npm install @bratsos/workflow-engine-console
 ```
 
-Unlike the packages above, the console is installed **without** `@alpha`: its `latest` tag is the current 1.0 alpha, and its `alpha` tag is an old version that does not install (`EUNSUPPORTEDPROTOCOL`). Its version must match the engine's alpha exactly, because it peers on that one version; with `@bratsos/workflow-engine@alpha` installed they match, and a different engine alpha fails with `ERESOLVE`.
+Install the console without a dist-tag. Its `peerDependencies` specify the exact engine version it needs. Match the engine to that requirement. The console and the engine have separate version numbers.
 
 ---
 
@@ -89,7 +89,7 @@ npm install -D prisma@7
 
 The engine supports Prisma 6, 7 and 8. Install `prisma` as a local dependency: `npx prisma` without a local install runs Prisma 8, so a Prisma 6 or 7 project that skips it runs the wrong major.
 
-**Prisma 6** takes the same commands with `@6` and no adapter. It receives only security patches until 2026-11-19 (Prisma's [release status](https://www.prisma.io/docs/orm/release-status)), so start new projects on 7.
+**Prisma 6** takes the same commands with `@6` and no adapter. The default setup for new projects here uses Prisma 7.
 
 ```bash
 npm install @prisma/client@6
@@ -112,6 +112,6 @@ npm install --save-exact @prisma/orm-sqlite@8.0.1-ea.0 temporal-polyfill@^1.0.8
 npm install --save-dev --save-exact prisma@8.0.1
 ```
 
-Use the [Prisma 8 setup](../persistence/prisma-setup.md#prisma-8) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories. Existing projects on the pinned release candidates can keep their current versions and contracts.
+Use the [Prisma 8 setup](../persistence/prisma-setup.md#prisma-8) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories.
 
 > **Note:** `@ai-sdk/google` and `@openrouter/ai-sdk-provider` are direct dependencies of `@bratsos/workflow-engine`; OpenRouter's Batch API is called over plain HTTP and needs no additional SDK. The Prisma adapters never import `@prisma/client` themselves — you pass them the client you generated, so Prisma 7's `prisma-client` generator with a custom `output` works unchanged. The engine also ships its reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` (Prisma 6 and 7) and a [Prisma 8 contract renderer](../persistence/prisma-setup.md#prisma-8); see [Prisma Setup](../persistence/prisma-setup.md).

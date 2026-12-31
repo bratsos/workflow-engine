@@ -46,7 +46,7 @@ const kernel = createKernel({
 });
 ```
 
-The core `ActivityExecutor` port is backward-compatible: the default `createLocalExecutor()` replicates in-process behavior byte-for-byte, so existing kernels that don't set `executor` are unchanged.
+The kernel runs stages in process through `createLocalExecutor()` when no executor is configured.
 
 ## The worker (separate process / machine)
 
@@ -66,7 +66,7 @@ const worker = createActivityWorker({
   stageIds: ["heavy"],
   stageCodeVersion: "v1",
 
-  // Optional (v0.11+):
+  // Optional error reporting and backoff
   onError: (error, { consecutiveFailures }) => {
     // Called whenever processOne() throws (e.g. a permanent lease/version
     // mismatch). Defaults to the engine logger's error level (see setLogger),
@@ -78,11 +78,11 @@ const worker = createActivityWorker({
 worker.start();
 ```
 
-The worker holds **zero standing credentials** — it receives a presigned URL from the broker for each artifact PUT/GET.
+The worker uses a broker token and a presigned URL for each artifact PUT or GET. The broker owns the object-store credentials.
 
-**What the stage context looks like on the worker.** `StageContext` requires `step`, `ai`, `aiLogger` and `abortSignal`, and the worker builds all four itself: `step` is `createStepApi()` from `@bratsos/workflow-engine/kernel` with no ledger, so every `ctx.step.*` call throws `StepLedgerNotConfiguredError` (no durable steps on a remote worker in v1); `ctx.ai` and `ctx.aiLogger` throw `AIServicesNotConfiguredError` (bring your own AI client); and `abortSignal` is a fresh `AbortController().signal` that never fires — the kernel's heartbeat-driven abort does not cross the worker boundary, and `ActivityRunInput.abortSignal` is not serialisable, so a remote executor drops it. Stages that use `ctx.step.*`, `ctx.ai` or `ctx.abortSignal` must run in-process.
+**What the stage context looks like on the worker.** `StageContext` requires `step`, `ai`, `aiLogger` and `abortSignal`, and the worker builds all four itself: `step` is `createStepApi()` from `@bratsos/workflow-engine/kernel` with no ledger, so every `ctx.step.*` call throws `StepLedgerNotConfiguredError` (no durable steps on a remote worker); `ctx.ai` and `ctx.aiLogger` throw `AIServicesNotConfiguredError` (bring your own AI client); and `abortSignal` is a fresh `AbortController().signal` that never fires — the kernel's heartbeat-driven abort does not cross the worker boundary, and `ActivityRunInput.abortSignal` is not serialisable, so a remote executor drops it. Stages that use `ctx.step.*`, `ctx.ai` or `ctx.abortSignal` must run in-process.
 
-**Cancellation (v0.11+):** the worker's heartbeat loop watches the broker's heartbeat response for a cancel signal (lease fenced/reaped). If it's set, the worker still lets the in-flight activity finish, but skips the presign/report round-trip afterward instead of attempting a doomed report against a lease that's gone.
+**Cancellation.** the worker's heartbeat loop watches the broker's heartbeat response for a cancel signal (lease fenced/reaped). If it's set, the worker still lets the in-flight activity finish, but skips the presign/report round-trip afterward instead of attempting a doomed report against a lease that's gone.
 
 ## The orchestrator side
 
@@ -119,16 +119,16 @@ Workers PUT blobs directly to S3/R2 via the presigned URL — the broker server 
 
 ## Durability & safety
 
-- **No new DB table / no migration**: the engine's `SUSPENDED` `WorkflowStage` row + a claim-checked payload are the durable anchor; the in-memory broker rehydrates on poll, with the absolute deadline preserved across restarts.
+- **Persistence**: the engine's `SUSPENDED` `WorkflowStage` row + a claim-checked payload are the durable anchor; the in-memory broker rehydrates on poll, with the absolute deadline preserved across restarts.
 - **Durable reports**: the worker writes its outcome to a deterministic blob key before calling `report()`; on orchestrator restart the proxy recovers the outcome without re-running the activity.
 - **Lease renewal / heartbeat**: workers heartbeat while running; the broker's stale-lease sweep re-leases tasks from crashed workers.
 - **Deploy safety**: set the same `stageCodeVersion` on `defineRemoteStage`, the broker, and the workers. After a deploy bumps the version, a task suspended under the old version is failed rather than resumed from a stale report.
 - **Output-key boundary**: worker-supplied artifact keys are prefix-validated (confused-deputy prevention).
-- **Retry verdict**: a stage that throws a value carrying the `NonRetryableError` brand on a worker reports its message (as before) plus `retryable: false`; through the `ActivityExecutor` port, `createRemoteExecutor` passes it to `job.execute`, so the job is not retried. Every other error is retried with the same text as before. The field is optional on the wire: a worker from an earlier release omits it and a broker from an earlier release drops it. A `defineRemoteStage` proxy fails the run on any failed outcome, retryable or not, as `remote activity failed` when the message is empty.
+- **Retry verdict.** The worker reports `retryable: false` for `NonRetryableError`. `createRemoteExecutor` passes the verdict to `job.execute`, which otherwise applies the job retry policy. A `defineRemoteStage` proxy fails the run on a failed outcome and supplies `remote activity failed` if the message is empty.
 
 ### Custom broker stores
 
-Starting with `@bratsos/workflow-engine-host-remote@0.3.0-alpha.10`, a custom `BrokerStore` must implement `compareAndSet(taskId, expected, patch)`. The built-in `InMemoryBrokerStore` already supports it.
+Implement `compareAndSet(taskId, expected, patch)` on a custom `BrokerStore`. The built-in `InMemoryBrokerStore` implements it.
 
 - Compare `status` and `leaseToken` plus `leasedAt` when supplied. An explicit `null` must match a stored `null`.
 - Check and apply the patch in one atomic write. Return `true` only if the write succeeded. Return `false` for a missing task or a mismatch. For SQL, use a conditional `UPDATE` and check the affected row count.
@@ -141,7 +141,7 @@ These checks allow one report per assignment. A stale poll cannot undo a report,
 | Export | Package | Purpose |
 |--------|---------|---------|
 | `defineRemoteStage(real, transport, opts?)` | host-remote | Proxy stage: suspends and resumes through the broker |
-| `createActivityWorker(cfg)` | host-remote | Worker loop: lease → run → report. `cfg.onError` (v0.11+) observes loop errors; `cfg.maxBackoffMs` (v0.11+, default 30s) caps retry backoff |
+| `createActivityWorker(cfg)` | host-remote | Worker loop: lease → run → report. `cfg.onError` observes loop errors; `cfg.maxBackoffMs` (default 30s) caps retry backoff |
 | `createBrokerHttpServer(deps)` | host-remote | HTTP broker server (`/lease`, `/report`, `/heartbeat`, `/presign`, `/blob`) |
 | `createHttpWorkerTransport(cfg)` | host-remote | Worker transport over HTTP (bearer auth) |
 | `createInProcessTransport(broker, objectStore)` | host-remote | In-process transport for dev/tests |
@@ -152,7 +152,7 @@ These checks allow one report per assignment. A stale poll cannot undo a report,
 
 ## Limitations
 
-- No mid-activity cancellation — `execute()` itself is never interrupted; a fenced/reaped lease is only detected between heartbeats, so the worker finishes the activity and (as of v0.11) skips the doomed report rather than sending one, but it does not abort the run in progress. `ctx.abortSignal` is present on the worker but never fires.
+- No mid-activity cancellation — `execute()` itself is never interrupted; a fenced/reaped lease is only detected between heartbeats, so the worker finishes the activity and skips the doomed report rather than sending one, but it does not abort the run in progress. `ctx.abortSignal` is present on the worker but never fires.
 - The blocking `createRemoteExecutor` submits every attempt of a stage record under one task id (the record id): the broker keeps a reported task until it restarts, so every later delivery gets the first report back and the worker never runs again: a stage that fails once fails every retry, whatever its `maxAttempts`; route such stages through the proxy stage. If the broker forgets a task, the executor resubmits it and the worker runs again even when its durable report exists. Workers on that route must be safe to repeat.
 - `run.purge` does not remove the blocking executor's reports under `remote-activity/<runId>/`; delete them with your own retention job. The proxy stage's reports go under `workflow-v2/<workflowType>/<runId>/<stageId>/remote/`: on the engine's own blob store `run.purge` deletes them with the run; on separate worker storage nothing does.
 - No durable steps or injected AI services on the worker — `ctx.step.*` throws `StepLedgerNotConfiguredError` and `ctx.ai` throws `AIServicesNotConfiguredError` (see above).

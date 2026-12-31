@@ -8,7 +8,7 @@ Node.js host for the [`@bratsos/workflow-engine`](../workflow-engine) command ke
 npm install @bratsos/workflow-engine-host-node@alpha
 ```
 
-Name the `alpha` tag, next to `@bratsos/workflow-engine@alpha`: a bare install resolves `latest`, which is a 0.x host built for the 0.13 engine.
+Pair this host with `@bratsos/workflow-engine@alpha`. Verify that the host depends on the engine version your application uses.
 
 ## Quick Start
 
@@ -17,8 +17,8 @@ import { createKernel } from "@bratsos/workflow-engine/kernel";
 import { createNodeHost } from "@bratsos/workflow-engine-host-node";
 import { createPrismaJobQueue } from "@bratsos/workflow-engine";
 
-const kernel = createKernel({ /* ... */ });
 const jobTransport = createPrismaJobQueue(prisma);
+const kernel = createKernel({ ...kernelOptions, jobTransport });
 
 const host = createNodeHost({
   kernel,
@@ -49,7 +49,7 @@ Creates a new Node host instance.
 | `jobAbsoluteTimeoutMs` | `number` | `3_600_000` | Absolute tier: a job claimed longer ago than this (from `startedAt`, which no heartbeat refreshes) is failed terminally with `LEASE_ABSOLUTE_CAP`; `0` disables |
 | `jobHeartbeatIntervalMs` | `number` | `60_000` | How often the job in flight dispatches `job.heartbeat`, which renews its lease and aborts the stage's `ctx.abortSignal` when the run is cancelled or the lease is lost |
 | `maxClaimsPerTick` | `number` | `10` | Max pending runs to claim per orchestration tick |
-| `serves` | `ServedDefinition[] \| "all"` | derived from registry | Which definition versions this host claims, dequeues and polls; `"all"` restores the pre-1.0 predicate |
+| `serves` | `ServedDefinition[] \| "all"` | derived from registry | Definition versions this host claims, dequeues and polls. `"all"` disables version filtering |
 | `maxSuspendedChecksPerTick` | `number` | `10` | Max suspended stages to poll per tick |
 | `maxOutboxFlushPerTick` | `number` | `100` | Max outbox events to flush per tick |
 | `retention` | `RetentionOptions` | off | `{ olderThanMs, statuses?, limit? }`: delete terminal runs older than this through `run.purge` at the end of every tick |
@@ -93,6 +93,7 @@ The host runs two concurrent loops:
    - `lease.reapStale` -- re-queue jobs whose heartbeat stopped; fail jobs past `jobAbsoluteTimeoutMs`
    - `outbox.flush` -- publish pending events through EventSink
    - `run.reapStuck` -- fail RUNNING runs with no recent activity; re-enqueue a PENDING stage that lost its job
+   - `engine.prune` applies configured table retention in bounded batches when `prune` is set
    - `run.purge` -- only when `retention` is set: delete terminal runs older than `olderThanMs`
 
    A firing that lands while the previous tick is still running is skipped, not queued, so a suspended-stage replay longer than the interval never overlaps the next tick in this process; `orchestrationTicks` counts only ticks that ran. Several hosts may tick against one database: the kernel claims each suspended stage before polling it, and a run pinned to a definition version this build does not serve is left for a host that does.
@@ -110,15 +111,15 @@ The host runs two concurrent loops:
 
 Signal handlers (`SIGTERM`, `SIGINT`) automatically call `stop()` for graceful shutdown. `stop()` lets the in-flight orchestration tick and the job in flight finish (each up to `shutdownTimeoutMs`) and then flushes the outbox once more, bounded by the same timeout, so `workflow:completed` for a run this process finished reaches the `EventSink` (and your plugins) here rather than in whichever process ticks next. Flush errors are logged, not thrown. Set `flushOutboxOnStop: false` when another process owns event publication.
 
+A flush starts no further claims or sink calls after its timeout or after Node shutdown cancels its tick. A claim already sent to the database can finish, and a sink call already in flight can settle under its original owner fence.
+
 ### `workerId` and the job transport
 
-`job_queue.workerId` is written by the transport, not the host, and the transport is built first — left alone, `createPrismaJobQueue(prisma)` generated `worker-<pid>-<timestamp>`, an id no host answered to. As of 0.4.4 `start()` offers this host's `workerId` to the transport (`JobTransport.adoptWorkerId`, optional on the port): a transport with no `workerId` of its own adopts it, one built with an explicit id keeps it and the host logs a single `workerId mismatch` line naming both. Build the queue as `createPrismaJobQueue(prisma)` under a host.
+`start()` passes its `workerId` to transports that implement `adoptWorkerId`. Share one `createPrismaJobQueue(prisma)` between the kernel and its host. The queue writes the host ID to `job_queue.workerId`. An explicit queue ID takes precedence and the host logs a mismatch when the two IDs differ.
 
 ### Spreading one run across workers
 
-The host that completes a job is the one that dispatches `run.transition`, so it enqueues the next execution group from its own process. Before 0.4.4 it then went straight back to `dequeue()` while every other worker was still parked in its `jobPollIntervalMs` timer, and won the stage it had just created almost every time — a sequential pipeline ran end-to-end on a single worker however many were alive.
-
-The loop now pauses for a uniform draw over `[0, postJobYieldMs)` after a **completed** job (the only outcome that enqueues a successor from this process), giving this worker the same phase as every competitor. `postJobYieldMs` defaults to `jobPollIntervalMs`; set it to `0` to turn the pause off (lowest latency for a single-worker deployment, at the cost of pinning each run to one worker again).
+A host that completes a job dispatches `run.transition` and enqueues the next execution group. To give other workers a chance to take the next job, the host waits a random interval in `[0, postJobYieldMs)` after a completed job. The default is `jobPollIntervalMs`. On a single worker, set `postJobYieldMs: 0` to minimize latency between stages.
 
 The pause is skipped while the loop is draining a backlog: once `dequeue()` hands it a job from a run other than the one it just completed, it stops pausing until the queue comes back empty, so a queue with real work in it costs at most one pause rather than one per job.
 
@@ -189,12 +190,14 @@ Dispatches `command` via `kernel.dispatch()`, starts `host` if it isn't already 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `kernel` | `Kernel` | required | Kernel instance to dispatch `command` to |
-| `persistence` | `RunAndWaitPersistence` | required | Minimal structural subset of `WorkflowPersistence` (`getRun`, `getStagesByRun`) used for polling |
+| `persistence` | `RunAndWaitPersistence` | required | Supply `getRun` and `getStagesByRun`. Include `getRunStatus` for status-only polling |
 | `host` | `NodeHost` | required | Host to start (if needed) and poll against |
 | `command` | `RunCreateCommand` | required | The `run.create` command to dispatch |
 | `pollIntervalMs` | `number` | `3_000` | Interval between polls |
 | `onStageChange` | `(stages: StageStatus[]) => void` | none | Called when the stage-status snapshot changes |
 | `signal` | `AbortSignal` | none | Aborts the wait; throws `Error("runAndWait aborted")` |
+
+Use the same persistence instance as the kernel. With `getRunStatus`, active polls avoid loading run inputs, outputs and configuration. Omit `onStageChange` unless you need progress updates. It requests the stages on every poll. The terminal result always includes stage details.
 
 ### `RunAndWaitResult`
 
@@ -254,10 +257,8 @@ Run claiming uses `FOR UPDATE SKIP LOCKED` in PostgreSQL to prevent race conditi
 
 ### Rolling deploys
 
-Build the kernel's registry with `createWorkflowRegistry(workflows)`. A run is pinned to the structural version of its workflow at `run.create`, and a host only claims, dequeues and polls runs whose `(workflowId, version)` it serves — old workers finish their own runs, new workers never adopt an incompatible one. Leave `serves` unset to derive it from the registry; `serves: "all"` restores the pre-1.0 behaviour. `run.listVersions` shows which versions still have runs and whether this build serves them; `run.redrive` with `definitionVersion: "latest"` moves a stranded run forward.
+Build the registry with `createWorkflowRegistry(workflows)` and leave `serves` unset. Each host claims, dequeues and polls its own workflow definitions. Use `run.listVersions` to identify versions with active work. Keep a worker serving each version until it drains. To resume on a different definition, redrive a terminal run with `definitionVersion: "latest"`.
 
 ## License
 
 MIT
-
-A flush starts no further claims or sink calls after its timeout or after Node shutdown cancels its tick. A claim already sent to the database can finish, and a sink call already in flight can settle under its original owner fence.

@@ -1,14 +1,10 @@
 # Definition Versioning, Version-Filtered Claiming and Shadowing
 
-A workflow definition changes every time you deploy, but runs in flight must not silently change shape because the pipeline was edited mid-execution. To guarantee execution consistency without freezing deployments, the engine stamps every run with a definition version, records the structural contract that version identifies as a content-addressed snapshot, routes execution so hosts only claim runs they can faithfully execute, and provides shadowing utilities to verify candidate builds against recorded production runs in CI. This reference covers how definition versions are derived and declared, how snapshot records are stored, how version-filtered claiming isolates rolling deploys, how drain status is queried, how persistence adapters implement versioning, and how candidate definitions are shadowed against live runs.
+With definition versioning enabled, a run stores the version of the workflow it executes. The engine saves the corresponding structural snapshot once per workflow and version. Use shadowing to check candidate definitions against recorded runs before deployment.
 
-## Why pinning rather than patch markers
+## How pinning works
 
-The engine answers completed steps from a ledger rather than replaying history from an event log. This execution model makes it a specification engine (comparable to Netflix Conductor or LittleHorse) rather than a replay engine (comparable to Temporal or Cadence). 
-
-In replay engines, workflow code must re-execute past events deterministically to reconstruct execution state, requiring developers to litter workflow code with version checks (`getVersion()`, patch markers) and carry backwards-compatible branching indefinitely until old runs terminate. In specification engines, execution state is preserved directly in the database ledger, and stages execute forward against a recorded structural contract.
-
-For this engine family, the correct versioning model is **pinning**: a run resolves against the definition version it was created under. A host only claims or processes a run if that host's build serves the run's pinned definition. When a pipeline changes, there are no patch markers to insert, no legacy code branches to maintain, and no code paths to retire.
+A worker advertises the definitions it serves. The run claim, job dequeue and suspended-stage poll can filter by those versions. Keep workers for active versions until their runs drain. A terminal run can move to another served version through [redrive](14-redrive.md).
 
 ## Deriving the definition version
 
@@ -136,23 +132,7 @@ CREATE TABLE "workflow_definitions" (
 );
 ```
 
-The table deliberately has no `(workflowId)` index: the compound primary key
-already leads with that column, so a lookup by workflow alone plans
-identically either way, and no query in the engine reads the table by
-workflow alone. An earlier draft of the hand-written migration created one;
-if you ran it, `DROP INDEX CONCURRENTLY IF EXISTS
-"workflow_definitions_workflowId_idx";` is safe.
-
-On `workflow_runs`, two columns support versioning:
-
-```sql
-ALTER TABLE "workflow_runs" ADD COLUMN "definitionVersion" TEXT;
-ALTER TABLE "workflow_runs" ADD COLUMN "redriveCount" INTEGER NOT NULL DEFAULT 0;
-CREATE INDEX "workflow_runs_definitionVersion_idx"
-  ON "workflow_runs" ("definitionVersion");
-CREATE INDEX "workflow_runs_status_workflowId_definitionVersion_idx"
-  ON "workflow_runs" ("status", "workflowId", "definitionVersion");
-```
+The compound primary key supports exact lookups by `(workflowId, version)` and begins with `workflowId`. Avoid adding a separate index on `workflowId` without a measured need. The [reference schema](05-persistence-setup.md) also stores nullable `definitionVersion` and a `redriveCount` counter on `workflow_runs`. Keep the indexes on `definitionVersion` and `(status, workflowId, definitionVersion)`.
 
 The definition record is written insert-if-absent at `run.create` time via `persistence.insertDefinitionIfAbsent`. Thousands of runs executing the same version share a single row in `workflow_definitions`. `RunCreateResult` returns the pinned version:
 
@@ -227,11 +207,11 @@ const kernel = createKernel({
 });
 ```
 
-`createWorkflowRegistry` verifies that workflow IDs are unique and implements `listWorkflows`. If a manual `{ getWorkflow }` registry without `listWorkflows` is provided, version filtering is disabled, and claiming remains unfiltered for backwards compatibility.
+`createWorkflowRegistry` verifies that workflow IDs are unique and implements `listWorkflows`. If a manual `{ getWorkflow }` registry without `listWorkflows` is provided, version filtering is disabled, and claiming remains unfiltered.
 
 ### Claiming query mechanism
 
-When `listWorkflows` is implemented, `run.claimPending` gathers the `(workflowId, version)` pairs served by the host using `servedDefinitions(deps.registry)`. It passes these pairs as `serves` to `persistence.claimNextPendingRun`:
+With an enumerating registry, `run.claimPending` derives the served `(workflowId, version)` pairs and passes them as `serves` to persistence. For a safe integer `maxClaims` greater than one it first tries `claimPendingRuns(maxClaims, { now, serves })`. PostgreSQL supports this path inside the kernel transaction with the standard Prisma claim implementation and `$queryRawUnsafe`. If the optional method is missing or returns `undefined`, the kernel uses `claimNextPendingRun` per claim. An empty array from the batch method means there was no work.
 
 ```typescript
 interface ServedDefinition {
@@ -240,7 +220,7 @@ interface ServedDefinition {
 }
 ```
 
-In the PostgreSQL persistence implementation, claiming uses `FOR UPDATE SKIP LOCKED` with a row-value `IN` predicate:
+PostgreSQL claims rows in priority order with `FOR UPDATE SKIP LOCKED`. For two distinct workflow IDs and versions the following example binds the page size as `$10`. The one-run path uses `LIMIT 1`.
 
 ```sql
 WITH claimed AS (
@@ -250,7 +230,7 @@ WITH claimed AS (
     AND (("workflowId", "definitionVersion") IN (($4, $5), ($6, $7))
       OR ("definitionVersion" IS NULL AND "workflowId" IN ($8, $9)))
   ORDER BY priority DESC, "createdAt" ASC
-  LIMIT 1
+  LIMIT $10
   FOR UPDATE SKIP LOCKED
 )
 UPDATE "workflow_runs"
@@ -263,25 +243,9 @@ WHERE "workflow_runs".id = claimed.id
 RETURNING "workflow_runs".*
 ```
 
-The served pairs are bound as row values from `$4` onwards, followed by the
-distinct workflow ids they name. The predicate has two arms, and the second
-arm's workflow-id restriction is the point: a run created before the
-consumer migrated has `definitionVersion = NULL` and is claimable by any
-host that *has* the workflow, but not by a host whose registry has never
-heard of it — which would adopt the run only to fail it with
-`WORKFLOW_NOT_FOUND`. An empty `serves` (a registry that enumerated no
-workflows) gets `AND false` and claims nothing: a host that serves no
-workflow has no work. Omit `serves` — or pass `serves: "all"` at the host —
-for the pre-1.0 predicate, which claims any pending run.
+Bind each pair starting at `$4`, followed by the distinct workflow IDs and the batch limit. Apply the filter before `LIMIT`. A pinned run requires a matching pair. An unpinned run (`definitionVersion IS NULL`) requires only the workflow ID. An empty list claims nothing. Omitting the filter at the persistence layer permits any pending run.
 
-`run.claimPending` takes `serves` directly as well: pass `"all"` to claim
-regardless of version (the pre-1.0 behaviour), or an explicit
-`readonly ServedDefinition[]` to claim on behalf of another build. Left
-unset, the kernel derives it from the registry. `stage.pollSuspended` takes
-the same option with the same defaulting, both shipped hosts expose it as
-`serves` in their config and forward it to both commands, and
-`Kernel.servedDefinitions()` returns the pairs a host passes to its job
-dequeue when it has no configuration of its own.
+`run.claimPending` and `stage.pollSuspended` derive their filters from the registry unless given an explicit `readonly ServedDefinition[]` or `"all"`. Both hosts forward `serves` to those commands and use `Kernel.servedDefinitions()` for dequeue by default. Keep the filter enabled on workers that serve only part of a fleet.
 
 ### Handling unserved runs across handlers
 
@@ -289,7 +253,7 @@ During rolling deployments or when workloads are partitioned across dedicated wo
 
 - **Pending runs**: A `PENDING` run at a version the claiming host does not serve is ignored by the SQL claim query. It is left `PENDING` in the database, waiting for a host that serves its version. It is never marked `FAILED` with `WORKFLOW_NOT_FOUND`.
 - **The job dequeue**: A job carries its run's version on the payload as `_definitionVersion`, and `dequeue({ serves })` filters on it, so in a fleet a host rarely claims a job it cannot execute. A transport that cannot express the filter may ignore it; the kernel's version-ghost handling below is the backstop.
-- **Running jobs (`job.execute`)**: If a job is dequeued by a worker whose build does not serve the run's pinned version, `handleJobExecute` catches the mismatch via `assertServesRun`. Instead of failing the stage or run, it returns `{ outcome: "failed", ghost: true, ghostReason: "version", error: ... }`. The host re-delivers the job, and the run remains `RUNNING`. When the transport implements the optional `JobQueue.defer(jobId, nextPollAt, reason, fence?)`, `executeJobWithHeartbeat` returns the job to `PENDING` through it with `deferred: true`, offered again after `HOST_DEFAULTS.versionDeferMs` (30 s) and **without** spending an attempt — a mismatch clears when a deploy finishes, not on the next tick, and re-delivering through the failure path would exhaust a three-attempt budget in about fifteen seconds. A transport without `defer` falls back to `fail(jobId, error, true)`, which is correct but bounded by the budget. A version refusal releases the attempt's idempotency key. The matching worker can execute that same attempt. See [custom persistence](05-persistence-setup.md) for `canReplay` and refusals cached by older hosts. The complete set of `ghostReason` values is `"orphan" | "race" | "version"`.
+- **Running jobs (`job.execute`)**: If a job is dequeued by a worker whose build does not serve the run's pinned version, `handleJobExecute` catches the mismatch via `assertServesRun`. Instead of failing the stage or run, it returns `{ outcome: "failed", ghost: true, ghostReason: "version", error: ... }`. The host re-delivers the job, and the run remains `RUNNING`. When the transport implements the optional `JobQueue.defer(jobId, nextPollAt, reason, fence?)`, `executeJobWithHeartbeat` returns the job to `PENDING` through it with `deferred: true`, offered again after `HOST_DEFAULTS.versionDeferMs` (30 s) and **without** spending an attempt — a mismatch clears when a deploy finishes, not on the next tick, and re-delivering through the failure path would exhaust a three-attempt budget in about fifteen seconds. A transport without `defer` falls back to `fail(jobId, error, true)`, which is correct but bounded by the budget. A version refusal releases the attempt's idempotency key. The matching worker can execute that same attempt. See [custom persistence](05-persistence-setup.md) for `canReplay`. The complete set of `ghostReason` values is `"orphan" | "race" | "version"`.
 - **Transitions and polling**: `run.transition` and `stage.pollSuspended` verify `servesRun(run, workflow)`. If the current host does not serve the run, the handlers no-op. `getSuspendedStages(beforeDate, { limit, serves })` applies the filter in the query that lists ready stages, so an unserving host normally never claims a stage's poll lease at all; a stage that slips through (a run whose version changed between the query and the claim) is handed back to the deadline the row already had rather than released to `now`, so it neither churns two version-bumping writes per tick nor permanently occupies a candidate slot in the `maxChecks` window.
 - **Stuck run reaper (`run.reapStuck`)**: When sweeping for wedged runs, `run.reapStuck` skips runs whose pinned version is not served by the local host. An unserved run receives no local updates and quickly exceeds the stuck timeout threshold; reaping it would fail a run that is executing normally on a peer worker.
 
@@ -297,7 +261,7 @@ During rolling deployments or when workloads are partitioned across dedicated wo
 
 The engine deliberately provides **no automatic timeout-based reaper** for runs with unserved definition versions.
 
-A host cannot differentiate between "a peer worker on the old build is temporarily restarting or deploying" and "the worker fleet for this version has been decommissioned forever". A timeout reaper would inevitably destroy healthy, in-flight production runs during extended rolling deploys or network partitions. Unserved runs remain active in the database and are surfaced through operational tooling (`run.listVersions`) so operators can intentionally move them forward with `run.redrive`.
+An unserved version on this host may be active on another worker. Check `run.listVersions` across deployments before retiring a worker pool. Keep a worker serving each version while active runs drain.
 
 ## Inspecting drain status: run.listVersions
 
@@ -322,7 +286,7 @@ interface RunListVersionsCommand {
 
 interface DefinitionVersionSummary {
   readonly workflowId: string;
-  /** null for runs created before migration. */
+  /** null for an unpinned run. */
   readonly definitionVersion: string | null;
   /** Run count broken down by status. */
   readonly counts: Readonly<Record<string, number>>;
@@ -348,9 +312,7 @@ interface RunListVersionsResult {
 }
 ```
 
-If the database schema has not been migrated to include `workflow_definitions`, `supported` returns `false`, and `versions` and `unservedHere` return empty arrays rather than deceptive zero counts.
-
-Entries where `servedHere: false` and `active > 0` indicate stranded runs. These runs require either keeping existing worker pools online until `drained` becomes `true`, or intervening with `run.redrive` to re-pin them to an active version.
+When definition versioning is unavailable, `supported` is `false` and both arrays are empty. A row with `servedHere: false` and `active > 0` identifies work this build cannot serve. Check peer deployments and restore a matching worker if needed. Only a terminal run can be re-pinned through [redrive](14-redrive.md).
 
 ## Persistence adapter surface: PersistenceCore
 
@@ -405,6 +367,11 @@ interface PersistenceCore {
     filter?: DefinitionVersionCountFilter,
   ): Promise<DefinitionVersionCount[]>;
 
+  claimPendingRuns?(
+    limit: number,
+    options: { now: Date; serves?: readonly ServedDefinition[] },
+  ): Promise<WorkflowRunRecord[] | undefined>;
+
   claimNextPendingRun(options?: {
     now?: Date;
     serves?: readonly ServedDefinition[];
@@ -417,7 +384,7 @@ interface PersistenceCore {
 }
 ```
 
-- `supportsDefinitionVersioning()`: Returns `false` on an unmigrated database. When `false`, the engine bypasses all version checks, treats runs as unpinned, and executes in legacy mode.
+- `supportsDefinitionVersioning()` reports whether the adapter can pin definitions. If disabled, runs are unpinned.
 - `ensureDefinitionVersioningDetected()`: Optional. An adapter whose capability answer comes from something other than the database (the Prisma adapter reads the generated client) implements it to confirm that answer against the live schema once, lazily; the kernel awaits it before any path that would write the versioning columns. It must be safe inside a caller's transaction, so it may not issue a statement that can fail.
 - `insertDefinitionIfAbsent(input)`: Inserts the definition snapshot if `(workflowId, version)` does not exist, and returns the persisted record in both insert and conflict cases. Returns `null` if versioning is unsupported.
 - `getDefinition(workflowId, version)`: Fetches a definition snapshot by compound key, or returns `null` if not found.
@@ -439,13 +406,9 @@ function detectDefinitionVersioning(prisma: PrismaClient): boolean {
 }
 ```
 
-The client check alone is not enough: `prisma generate` after editing the schema but before `migrate deploy` — every consumer passes through that state on a first migration, and so does any rolling deploy that ships code ahead of schema — leaves a client that advertises the models against a database that has neither, and every claim then dies with a raw `42703`. So the *database* is confirmed once, lazily, the first time a versioning-sensitive path runs (`ensureDefinitionVersioningDetected`), through a catalogue read that answers "absent" instead of raising: `to_regclass` and `pg_catalog.pg_attribute` on Postgres, `sqlite_master` and `pragma_table_info` on SQLite. It is not `SELECT 1 FROM workflow_definitions LIMIT 1`: a statement that fails inside a Postgres transaction aborts the whole transaction, so a probe that answered "not migrated" by failing would take the surrounding kernel transaction down with it. The capability state is shared by reference with every transactional clone, so the probe runs once per client and a downgrade one clone discovers is visible to all of them. Either "no" runs with versioning off; runs created meanwhile carry a null version and stay claimable, for life, by any host whose registry holds their workflow.
+Prisma verifies the live schema once through `ensureDefinitionVersioningDetected`. PostgreSQL uses `to_regclass` and `pg_catalog.pg_attribute`. SQLite uses `sqlite_master` and `pragma_table_info`. Probe the catalog instead of querying a table that may be absent. A failing query can abort the surrounding PostgreSQL transaction. Transactional clones share the detection result.
 
-`createPrismaWorkflowPersistence` accepts `definitionVersioning?: boolean` to
-skip both checks: `false` for a client whose schema carries the models
-against a database deliberately left unmigrated, `true` for a model surface
-the structural detection cannot see (a hand-written wrapper, a proxy). Left
-unset, detection decides.
+Leave `definitionVersioning` unset for automatic detection. Set it to `false` to disable pinning or `true` for a custom client whose model surface is hidden and whose schema you have verified. Recreate the adapter after changing schema capabilities.
 
 ## Shadowing: checking compatibility before deployment
 

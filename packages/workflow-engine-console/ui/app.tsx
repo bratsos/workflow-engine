@@ -1256,7 +1256,7 @@ function RunDetailView({
     const part = partNext.current && before !== null && lastDetail.current !== null;
     partNext.current = false;
     const query = before
-      ? `?stageEventsAfter=${before.lastSequence}${part ? "&stageEventsOnly=1" : ""}`
+      ? `?stageEventsAfter=${before.lastSequence}${part ? "&stageEventsOnly=1&omitRunPayloads=1" : ""}`
       : "";
     const answer = await api<RunDetail>(config, `/runs/${encodeURIComponent(runId)}${query}`);
     if (!part) lastDetail.current = answer;

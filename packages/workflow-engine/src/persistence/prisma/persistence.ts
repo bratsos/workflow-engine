@@ -50,6 +50,7 @@ import {
   DefinitionRegistrationRetryableError,
   RUN_ERASURE_COMMAND,
   RUN_WRITE_LEASE_MS,
+  SIGNAL_WAKE,
   StaleVersionError,
 } from "../interface";
 import { countActiveByStatus, SQLITE_RARE, sqliteDate } from "./active-stats";
@@ -81,7 +82,7 @@ import {
   isSqliteBusy,
   isUniqueViolation,
 } from "./sql-errors";
-import { registerSqliteTransaction } from "./transaction-reads";
+import { hasBaseReads, registerSqliteTransaction } from "./transaction-reads";
 import { utcTimestampParam } from "./utc-timestamps";
 
 // Structural client type -- see prisma-client-type.ts. Kept as a local
@@ -555,6 +556,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
     if (data.expectedVersion === undefined) {
       await this.prisma.workflowRun.update({
+        select: { id: true },
         where: { id },
         data: { ...updateData, version: { increment: 1 } },
       });
@@ -586,6 +588,17 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
   async getRun(id: string): Promise<WorkflowRunRecord | null> {
     const run = await this.prisma.workflowRun.findUnique({ where: { id } });
     return run ? this.mapWorkflowRun(run) : null;
+  }
+
+  async getLegacyRunMetadata(
+    id: string,
+  ): Promise<Pick<WorkflowRunRecord, "id" | "metadata" | "createdAt"> | null> {
+    if (!hasBaseReads(this, PrismaWorkflowPersistence.prototype, ["getRun"]))
+      return this.getRun(id);
+    return this.prisma.workflowRun.findUnique({
+      where: { id },
+      select: { id: true, metadata: true, createdAt: true },
+    });
   }
 
   async getRunStatus(id: string): Promise<Status | null> {
@@ -646,28 +659,29 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     if (ids.length === 0) return [];
     // A record another run names, as its own or in its archive, is not this
     // run's to erase: callers can write annotations too.
-    const foreign = await this.prisma.workflowStage.findMany({
-      where: { id: { in: ids }, workflowRunId: { not: workflowRunId } },
-      select: { id: true },
-    });
-    const taken = new Set(foreign.map((stage: { id: string }) => stage.id));
-    // `workflow_annotations_archived_record_idx` serves the lookup.
+    const taken = new Set<string>();
     const archived =
       this.databaseType === "postgresql"
         ? `("payload"->>'stageRecordId')`
         : `json_extract("payload", '$.stageRecordId')`;
-    for (const id of ids) {
-      if (taken.has(id)) continue;
-      const claims = await readOutboxSql(
+    // Both arms seek on the candidate ids (primary key and the partial
+    // workflow_annotations_archived_record_idx). Keep SQLite bind counts
+    // bounded even when a native driver expands repeated placeholders.
+    for (let offset = 0; offset < ids.length; offset += 400) {
+      const chunk = ids.slice(offset, offset + 400);
+      const params = chunk.map((_, i) => `$${i + 2}`).join(", ");
+      const claims = await readOutboxSql<{ id: string }>(
         this.prisma,
         this.databaseType,
         { id: "text" },
-        `SELECT "id" FROM "workflow_annotations"
-          WHERE "key" = '${key}' AND ${archived} = $1 AND "workflowRunId" <> $2
-          LIMIT 1`,
-        [id, workflowRunId],
+        `SELECT "id" FROM "workflow_stages"
+          WHERE "id" IN (${params}) AND "workflowRunId" <> $1
+         UNION
+         SELECT ${archived} AS "id" FROM "workflow_annotations"
+          WHERE "key" = '${key}' AND ${archived} IN (${params}) AND "workflowRunId" <> $1`,
+        [workflowRunId, ...chunk],
       );
-      if (claims.length > 0) taken.add(id);
+      for (const claim of claims) taken.add(claim.id);
     }
     return ids.filter((id) => !taken.has(id));
   }
@@ -686,7 +700,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
       result: IDEMPOTENCY_IN_PROGRESS_MARKER,
     };
     if (options?.unchecked) {
-      await this.prisma.idempotencyKey.create({ data: row });
+      await this.prisma.idempotencyKey.create({
+        data: row,
+        select: { id: true },
+      });
       return true;
     }
     const pg = this.databaseType === "postgresql";
@@ -756,31 +773,56 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     );
   }
 
-  /** `idempotency_keys_legacy_prefix_idx` serves the range. */
-  private deleteLegacyKeys(
+  /** Probe each legacy prefix as an indexed range, never a LIKE pattern.
+   * Keep the command in each branch so SQLite can seek both index columns.
+   * UNION ALL avoids a large OR whose plan can scan a whole command type. */
+  private async deleteLegacyKeys(
     commandType: string,
-    prefix: string,
+    prefixes: readonly string[],
   ): Promise<number> {
-    const collate = this.databaseType === "postgresql" ? ' COLLATE "C"' : "";
-    return writeRetentionSql(
-      this.prisma,
+    const pg = this.databaseType === "postgresql";
+    const collate = pg ? ' COLLATE "C"' : "";
+    if (!prefixes.length) return 0;
+    // Keep the outer mutation on the primary key. Repeating the partial
+    // predicate directly makes SQLite scan every unstamped key of this type.
+    const pk = pg
+      ? undefined
+      : (await this.retentionIndexes.of("idempotency_keys")).primaryKey;
+    const target = pk ? ` INDEXED BY "${pk.replaceAll('"', '""')}"` : "";
+    const recheck = pg
+      ? ' AND (SELECT "workflowRunId" IS NULL AND "commandType" = $1)'
+      : "";
+    const source = legacyKeys(
       this.databaseType,
-      `DELETE FROM ${legacyKeys(this.databaseType, "idempotency_keys_legacy_prefix_idx")}
-        WHERE "workflowRunId" IS NULL AND "commandType" = $1
-        AND "key"${collate} >= $2 AND "key"${collate} < $3`,
-      [commandType, ...prefixRange(prefix)],
+      "idempotency_keys_legacy_prefix_idx",
     );
-  }
-
-  async purgeJobKeys(jobIds: readonly string[]): Promise<number> {
     let removed = 0;
-    for (const id of jobIds) {
-      removed += await this.deleteLegacyKeys(
-        "job.execute",
-        `job:${id}:attempt:`,
+    for (let offset = 0; offset < prefixes.length; offset += 64) {
+      const chunk = prefixes.slice(offset, offset + 64);
+      const lookups = chunk
+        .map(
+          (_, i) =>
+            `SELECT "id" FROM ${source}
+          WHERE "workflowRunId" IS NULL AND "commandType" = $1
+          AND "key"${collate} >= $${2 * i + 2} AND "key"${collate} < $${2 * i + 3}`,
+        )
+        .join(" UNION ALL ");
+      const matches = pg ? `= ANY(ARRAY(${lookups}))` : `IN (${lookups})`;
+      removed += await writeRetentionSql(
+        this.prisma,
+        this.databaseType,
+        `DELETE FROM "idempotency_keys"${target} WHERE "id" ${matches}${recheck}`,
+        [commandType, ...chunk.flatMap(prefixRange)],
       );
     }
     return removed;
+  }
+
+  async purgeJobKeys(jobIds: readonly string[]): Promise<number> {
+    return this.deleteLegacyKeys(
+      "job.execute",
+      jobIds.map((id) => `job:${id}:attempt:`),
+    );
   }
 
   private async lockPurgeFence(fence: RunPurgeFence): Promise<void> {
@@ -822,12 +864,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
         WHERE "workflowRunId" IS NULL AND (${legacyRunId}) = $1`,
       workflowRunId,
     );
-    for (const id of stageRecordIds) {
-      idempotencyKeys += await this.deleteLegacyKeys(
-        "step.signal.wake",
-        `[${JSON.stringify(id)},`,
-      );
-    }
+    idempotencyKeys += await this.deleteLegacyKeys(
+      SIGNAL_WAKE,
+      stageRecordIds.map((id) => `[${JSON.stringify(id)},`),
+    );
     const steps = await execute(
       `DELETE FROM "workflow_steps" WHERE "stageRecordId" IN (
         SELECT "id" FROM "workflow_stages" WHERE "workflowRunId" = $1
@@ -928,27 +968,73 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     cutoff: Date,
     statuses: readonly PurgeableRunStatus[],
     limit: number,
+    options?: { includeStageRecordIds?: boolean },
   ): Promise<PurgeableRun[]> {
     if (statuses.length === 0 || limit <= 0) return [];
-    const runs = await this.prisma.workflowRun.findMany({
-      where: this.purgeable(cutoff, statuses),
-      // Oldest first, on the same "finished at" the filter reads: a run
-      // with no completedAt sorts by its last write.
-      orderBy: [{ completedAt: "asc" }, { updatedAt: "asc" }],
-      take: limit,
-      select: {
-        id: true,
-        workflowType: true,
-        status: true,
-        stages: { select: { id: true } },
-      },
-    });
-    return runs.map((run: any) => ({
-      id: run.id,
-      workflowType: run.workflowType,
-      status: run.status as PurgeableRunStatus,
-      stageRecordIds: run.stages.map((stage: any) => stage.id),
-    }));
+    if (!Number.isSafeInteger(limit))
+      throw new Error("Purge limit must be an integer");
+    if (!this.rawOutboxQueries) {
+      // A caller-owned transaction view may expose only model delegates.
+      const rows = await this.prisma.workflowRun.findMany({
+        where: this.purgeable(cutoff, statuses),
+        orderBy: [{ completedAt: "asc" }, { updatedAt: "asc" }],
+        take: limit,
+        select: {
+          id: true,
+          workflowType: true,
+          status: true,
+          ...(options?.includeStageRecordIds === false
+            ? {}
+            : { stages: { select: { id: true } } }),
+        },
+      });
+      return rows.map(({ id, workflowType, status, stages }: any) => ({
+        id,
+        workflowType,
+        status,
+        stageRecordIds: stages?.map((row: { id: string }) => row.id) ?? [],
+      }));
+    }
+    const pg = this.databaseType === "postgresql";
+    // One ordered seek per terminal status, then merge at most 3 * limit rows.
+    // NULL completion times use the same effective date for filtering AND
+    // ordering as deleteRun. The old two-column sort disagreed across dialects.
+    const age = 'COALESCE("completedAt", "updatedAt")';
+    const wanted = [...new Set(statuses)];
+    const parts = wanted.map(
+      (_, i) => `SELECT * FROM (
+      SELECT "id", "workflowType", ${pg ? '"status"::text' : '"status"'} AS "status", ${age} AS finished
+      FROM "workflow_runs" WHERE "status" IN ('COMPLETED', 'FAILED', 'CANCELLED')
+        AND "status" = $${i + 3}${pg ? `::"${this.statusEnumName}"` : ""}
+        AND ${age} <= ${pg ? utcTimestampParam(1) : "$1"}
+      ORDER BY ${age}, "id" LIMIT $2
+    ) AS candidates`,
+    );
+    const runs = await readOutboxSql<Omit<PurgeableRun, "stageRecordIds">>(
+      this.prisma,
+      this.databaseType,
+      { id: "text", workflowType: "text", status: "text" },
+      `SELECT "id", "workflowType", "status" FROM (${parts.join(" UNION ALL ")}) AS eligible
+        ORDER BY finished, "id" LIMIT $2`,
+      [pg ? cutoff.toISOString() : cutoff, limit, ...wanted],
+    );
+    const byId = new Map<string, PurgeableRun>(
+      runs.map((run) => [run.id, { ...run, stageRecordIds: [] }]),
+    );
+    if (options?.includeStageRecordIds === false) return [...byId.values()];
+    for (let offset = 0; offset < runs.length; offset += 400) {
+      const stages = await this.prisma.workflowStage.findMany({
+        where: {
+          workflowRunId: {
+            in: runs.slice(offset, offset + 400).map((run) => run.id),
+          },
+        },
+        select: { id: true, workflowRunId: true },
+      });
+      for (const stage of stages)
+        byId.get(stage.workflowRunId)?.stageRecordIds.push(stage.id);
+    }
+    return [...byId.values()];
   }
 
   async deleteRun(
@@ -976,7 +1062,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     };
   }
 
-  async getStuckRuns(stuckSince: Date): Promise<WorkflowRunRecord[]> {
+  async getStuckRuns(
+    stuckSince: Date,
+    options?: { skipWaiting?: boolean },
+  ): Promise<WorkflowRunRecord[]> {
     // Find RUNNING runs where both the run and ALL its stages
     // have not been updated since the threshold.
     const runs = await this.prisma.workflowRun.findMany({
@@ -992,7 +1081,38 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
       },
       orderBy: { updatedAt: "asc" },
     });
-    return runs.map((run: any) => this.mapWorkflowRun(run));
+    if (!options?.skipWaiting || runs.length < 2)
+      return runs.map((run: any) => this.mapWorkflowRun(run));
+    // Long sleeps repeatedly qualify as stuck. Batch the waiting check so
+    // each sleeper avoids separate status, job and stage queries every tick.
+    // Keep the handler's fresh check for every candidate we actually reap.
+    const candidates: WorkflowRunRecord[] = [];
+    for (let i = 0; i < runs.length; i += 400) {
+      const chunk = runs.slice(i, i + 400);
+      const stages = await this.prisma.workflowStage.findMany({
+        where: {
+          workflowRunId: { in: chunk.map((r: WorkflowRunRecord) => r.id) },
+          OR: [
+            { status: this.enums.status("PENDING") },
+            {
+              status: this.enums.status("SUSPENDED"),
+              nextPollAt: { gt: stuckSince },
+            },
+          ],
+        },
+        select: { workflowRunId: true, status: true },
+      });
+      const waiting = new Set<string>();
+      const pending = new Set<string>();
+      for (const stage of stages)
+        (stage.status === "PENDING" ? pending : waiting).add(
+          stage.workflowRunId,
+        );
+      for (const run of chunk)
+        if (!waiting.has(run.id) || pending.has(run.id))
+          candidates.push(this.mapWorkflowRun(run));
+    }
+    return candidates;
   }
 
   async claimPendingRun(id: string): Promise<boolean> {
@@ -1030,7 +1150,33 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     if (serves !== undefined && !this.prisma.$queryRawUnsafe) {
       return this.claimNextPendingRunOptimistic(0, serves);
     }
-    return this.claimNextPendingRunPostgres(options?.now ?? this.now(), serves);
+    const [claimed] = await this.claimPendingRunsPostgres(
+      options?.now ?? this.now(),
+      serves,
+    );
+    return claimed ?? null;
+  }
+
+  async claimPendingRuns(
+    limit: number,
+    options: { now: Date; serves?: readonly ServedDefinition[] },
+  ): Promise<WorkflowRunRecord[] | undefined> {
+    if (
+      this.databaseType !== "postgresql" ||
+      !this.prisma.$queryRawUnsafe ||
+      !this.isOutboxTransaction ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      !hasBaseReads(this, PrismaWorkflowPersistence.prototype, [
+        "claimNextPendingRun",
+      ])
+    )
+      return undefined;
+    return this.claimPendingRunsPostgres(
+      options.now,
+      this.versioning.enabled ? options.serves : undefined,
+      limit,
+    );
   }
 
   /**
@@ -1076,10 +1222,11 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
    * 3. Updates it to RUNNING
    * 4. Returns the claimed run
    */
-  private async claimNextPendingRunPostgres(
+  private async claimPendingRunsPostgres(
     now: Date,
     serves?: readonly ServedDefinition[],
-  ): Promise<WorkflowRunRecord | null> {
+    limit = 1,
+  ): Promise<WorkflowRunRecord[]> {
     // NOTE: deliberately calling `this.prisma.$queryRawUnsafe` /
     // `$queryRaw` directly below rather than destructuring into a local
     // first -- Prisma's runtime reads internal state off `this` inside its
@@ -1133,6 +1280,8 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
             )})))`;
         }
       }
+      const count = limit === 1 ? "1" : `$${4 + extraParams.length}`;
+      if (limit !== 1) extraParams.push(limit);
       results = await rawFor(this.prisma, "workflow_runs").$queryRawUnsafe!<
         any[]
       >(
@@ -1142,7 +1291,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
           WHERE status = $1::${enumType}
           ${servesClause}
           ORDER BY priority DESC, "createdAt" ASC
-          LIMIT 1
+          LIMIT ${count}
           FOR UPDATE SKIP LOCKED
         )
         UPDATE "workflow_runs"
@@ -1189,11 +1338,15 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
       );
     }
 
-    if (results.length === 0) {
-      return null;
-    }
-
-    return this.mapWorkflowRun(results[0]);
+    // UPDATE RETURNING can emit rows in heap order. Restore the claim
+    // order before the kernel schedules their post-commit enqueues.
+    return results
+      .map((row) => this.mapWorkflowRun(row))
+      .sort(
+        (a, b) =>
+          b.priority - a.priority ||
+          a.createdAt.getTime() - b.createdAt.getTime(),
+      );
   }
 
   /**
@@ -1217,6 +1370,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
         status: this.enums.status("PENDING"),
         ...(serves !== undefined ? this.servesFilter(serves) : {}),
       },
+      select: { id: true },
       orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
     });
 
@@ -1225,7 +1379,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     }
 
     // Step 2: Atomically claim it (only succeeds if still PENDING)
-    const result = await this.prisma.workflowRun.updateMany({
+    const claim = {
       where: {
         id: run.id,
         status: this.enums.status("PENDING"), // Optimistic lock
@@ -1236,8 +1390,15 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
         updatedAt: new Date(),
         version: { increment: 1 },
       },
-    });
-
+    };
+    const runs = this.prisma.workflowRun;
+    if (runs.updateManyAndReturn) {
+      const [claimed] = await runs.updateManyAndReturn(claim);
+      return claimed
+        ? this.mapWorkflowRun(claimed)
+        : this.claimNextPendingRunOptimistic(attempt + 1, serves);
+    }
+    const result = await runs.updateMany(claim);
     if (result.count === 0) {
       // Another worker claimed it, retry (bounded to avoid unbounded
       // recursion under heavy contention)
@@ -1381,8 +1542,8 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
    *
    * - runs by status, oldest PENDING: `workflow_runs_status_createdAt_id_idx`
    *   (covering: status and createdAt);
-   * - stages by status: `workflow_stages_status_idx`;
-   * - SUSPENDED stages that are due: `workflow_stages_status_idx` for the
+   * - stages by status: `workflow_stages_status_nextPollAt_idx`;
+   * - SUSPENDED stages that are due: `workflow_stages_status_nextPollAt_idx` for the
    *   `status` equality (SQLite, and Postgres without statistics), or
    *   `workflow_stages_nextPollAt_idx` for the range (Postgres once its
    *   statistics say few stages carry a deadline). Both stay bounded: the
@@ -1501,6 +1662,70 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
   // WorkflowStage Operations
   // ============================================================================
 
+  async insertPendingStages(
+    stages: readonly CreateStageInput[],
+    mode: "create" | "upsert",
+  ): Promise<ReadonlySet<string>> {
+    const runId = stages[0]?.workflowRunId;
+    const ids = new Set(stages.map((stage) => stage.stageId));
+    if (
+      !this.isOutboxTransaction ||
+      !runId ||
+      ids.size !== stages.length ||
+      !hasBaseReads(this, PrismaWorkflowPersistence.prototype, [
+        "createStage",
+        "upsertStage",
+      ]) ||
+      stages.some(
+        (stage) => stage.workflowRunId !== runId || stage.status !== "PENDING",
+      )
+    )
+      return new Set();
+    const now = new Date();
+    const model = this.prisma.workflowStage;
+    const data = stages.map((stage) => ({
+      ...stage,
+      status: this.enums.status("PENDING"),
+      attempt: stage.attempt ?? 0,
+      startedAt: stage.startedAt ?? (mode === "upsert" ? now : undefined),
+    }));
+    if (mode === "upsert") {
+      // A conflict must still bump the existing record's version and check
+      // its actual status. Only skip the kernel upsert for returned IDs.
+      if (
+        this.databaseType === "postgresql" ||
+        this.prisma.$databaseType === "sqlite"
+      ) {
+        if (!model.createManyAndReturn) return new Set();
+        const inserted = await model.createManyAndReturn({
+          data,
+          skipDuplicates: true,
+          select: { stageId: true },
+        });
+        return new Set(inserted.map((row) => row.stageId));
+      }
+      // Native SQLite lacks skipDuplicates. Updating the parent run has
+      // already taken the writer lock, so the existence check is stable.
+      for (let i = 0; i < stages.length; i += 400) {
+        const existing = await model.findMany({
+          where: {
+            workflowRunId: runId,
+            stageId: {
+              in: stages.slice(i, i + 400).map((stage) => stage.stageId),
+            },
+          },
+          select: { stageId: true },
+        });
+        for (const row of existing) ids.delete(row.stageId);
+      }
+    }
+    if (ids.size)
+      await model.createMany({
+        data: data.filter((row) => ids.has(row.stageId)),
+      });
+    return ids;
+  }
+
   async createStage(data: CreateStageInput): Promise<WorkflowStageRecord> {
     const stage = await this.prisma.workflowStage.create({
       data: {
@@ -1556,6 +1781,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
     if (data.expectedVersion === undefined) {
       await this.prisma.workflowStage.update({
+        select: { id: true },
         where: { id },
         data: { ...updateData, version: { increment: 1 } },
       });
@@ -1593,6 +1819,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
     if (data.expectedVersion === undefined) {
       await this.prisma.workflowStage.update({
+        select: { id: true },
         where: {
           workflowRunId_stageId: { workflowRunId, stageId },
         },
@@ -1684,6 +1911,26 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     return stage ? this.mapWorkflowStage(stage) : null;
   }
 
+  async getCompletedStageOutputs(
+    runId: string,
+  ): Promise<Pick<WorkflowStageRecord, "stageId" | "outputData">[]> {
+    if (
+      !hasBaseReads(this, PrismaWorkflowPersistence.prototype, [
+        "getStagesByRun",
+      ])
+    ) {
+      return this.getStagesByRun(runId, {
+        status: "COMPLETED",
+        orderBy: "asc",
+      });
+    }
+    return this.prisma.workflowStage.findMany({
+      where: { workflowRunId: runId, status: this.enums.status("COMPLETED") },
+      select: { stageId: true, outputData: true },
+      orderBy: [{ executionGroup: "asc" }, { stageNumber: "asc" }],
+    });
+  }
+
   async getStagesByRun(
     runId: string,
     options?: { status?: Status; orderBy?: "asc" | "desc" },
@@ -1725,9 +1972,6 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
         ...(serves !== undefined
           ? { workflowRun: this.servesFilter(serves) }
           : {}),
-      },
-      include: {
-        workflowRun: { select: { workflowType: true } },
       },
       // Oldest deadline first, so the cap below takes the stages that have
       // been waiting longest rather than whatever the heap hands back.
@@ -1802,7 +2046,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
   }
 
   async deleteStage(id: string): Promise<void> {
-    await this.prisma.workflowStage.delete({ where: { id } });
+    await this.prisma.workflowStage.delete({
+      where: { id },
+      select: { id: true },
+    });
   }
 
   // ============================================================================
@@ -1811,6 +2058,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
   async createLog(data: CreateLogInput): Promise<void> {
     await this.prisma.workflowLog.create({
+      select: { id: true },
       data: {
         workflowRunId: data.workflowRunId,
         workflowStageId: data.workflowStageId,
@@ -1827,6 +2075,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
   async saveArtifact(data: SaveArtifactInput): Promise<void> {
     await this.prisma.workflowArtifact.upsert({
+      select: { id: true },
       where: {
         workflowRunId_key: {
           workflowRunId: data.workflowRunId,
@@ -1852,6 +2101,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
   async loadArtifact(runId: string, key: string): Promise<unknown> {
     const artifact = await this.prisma.workflowArtifact.findUnique({
+      select: { data: true },
       where: {
         workflowRunId_key: { workflowRunId: runId, key },
       },
@@ -1871,6 +2121,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
   async deleteArtifact(runId: string, key: string): Promise<void> {
     await this.prisma.workflowArtifact.delete({
+      select: { id: true },
       where: {
         workflowRunId_key: { workflowRunId: runId, key },
       },
@@ -1933,11 +2184,12 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
 
     // Slow path: at least one row has an idempotency key, so the unique
     // constraint on (workflowRunId, key, idempotencyKey) may trigger.
-    if (this.databaseType === "postgresql") {
-      // Postgres: `createMany({ skipDuplicates: true })` compiles to
-      // INSERT ... ON CONFLICT DO NOTHING — single statement, safe
-      // inside a transaction. (skipDuplicates is NOT supported on
-      // SQLite in Prisma, so we can't use it cross-DB.)
+    if (
+      this.databaseType === "postgresql" ||
+      this.prisma.$databaseType === "sqlite"
+    ) {
+      // PostgreSQL and the Prisma 8 SQLite facade implement conflict-safe
+      // bulk inserts. Native Prisma 6/7 SQLite lacks skipDuplicates.
       await this.prisma.workflowAnnotation.createMany({
         data: rows,
         skipDuplicates: true,
@@ -1950,7 +2202,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     // violation, so swallowing the JS error is safe here.
     for (const row of rows) {
       try {
-        await this.prisma.workflowAnnotation.create({ data: row });
+        await this.prisma.workflowAnnotation.create({
+          data: row,
+          select: { id: true },
+        });
       } catch (error: any) {
         if (isUniqueViolation(error)) continue;
         throw error;
@@ -2121,6 +2376,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     const workflowStageId = await this.getStageIdForArtifact(runId, stageId);
 
     await this.prisma.workflowArtifact.upsert({
+      select: { id: true },
       where: {
         workflowRunId_key: { workflowRunId: runId, key },
       },
@@ -2165,8 +2421,13 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     if (this.databaseType === "postgresql" && this.isOutboxTransaction) {
       // Acquire reservations in the same order even if callers order their
       // input batches differently.
+      const tails = await this.outboxTails(runIds);
       for (const runId of runIds) {
-        await this.reserveOutboxSequence(runId, byRun.get(runId)!);
+        await this.reserveOutboxSequence(
+          runId,
+          byRun.get(runId)!,
+          tails.get(runId),
+        );
       }
       return;
     }
@@ -2175,8 +2436,15 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     // atomically. Retry the whole statement on sequence contention.
     for (let attempt = 0; ; attempt++) {
       const rows = [];
+      const tails = await this.outboxTails(runIds);
       for (const runId of runIds) {
-        rows.push(...(await this.outboxRows(runId, byRun.get(runId)!)));
+        rows.push(
+          ...(await this.outboxRows(
+            runId,
+            byRun.get(runId)!,
+            tails.get(runId),
+          )),
+        );
       }
       try {
         await this.prisma.outboxEvent.createMany({ data: rows });
@@ -2188,15 +2456,41 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
     }
   }
 
+  /** One reverse index seek per run, in one trip per chunk. A grouped MAX
+   * would walk all retained events for these runs. */
+  private async outboxTails(runIds: string[]): Promise<Map<string, number>> {
+    const tails = new Map<string, number>();
+    if (runIds.length < 2 || !this.rawOutboxQueries) return tails;
+    for (let i = 0; i < runIds.length; i += 400) {
+      const chunk = runIds.slice(i, i + 400);
+      const rows = await readOutboxSql<{ run: string; tail: number }>(
+        this.prisma,
+        this.databaseType,
+        { run: "text", tail: "int" },
+        `WITH requested(run) AS (VALUES ${chunk.map((_, j) => `($${j + 1})`).join(", ")})
+          SELECT run, COALESCE((SELECT sequence FROM "outbox_events"
+            WHERE "workflowRunId" = requested.run ORDER BY sequence DESC LIMIT 1), 0) AS tail
+          FROM requested`,
+        chunk,
+      );
+      for (const row of rows) tails.set(row.run, Number(row.tail));
+    }
+    return tails;
+  }
+
   private async outboxRows(
     workflowRunId: string,
     runEvents: CreateOutboxEventInput[],
+    tail?: number,
   ) {
-    const last = await this.prisma.outboxEvent.findFirst({
-      where: { workflowRunId },
-      orderBy: { sequence: "desc" },
-      select: { sequence: true },
-    });
+    const last =
+      tail !== undefined
+        ? { sequence: tail }
+        : await this.prisma.outboxEvent.findFirst({
+            where: { workflowRunId },
+            orderBy: { sequence: "desc" },
+            select: { sequence: true },
+          });
     let seq = last?.sequence ?? 0;
 
     return runEvents.map((event) => ({
@@ -2213,9 +2507,14 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
   private async reserveOutboxSequence(
     runId: string,
     events: CreateOutboxEventInput[],
+    tail?: number,
   ): Promise<void> {
     for (let attempt = 0; attempt <= MAX_CLAIM_ATTEMPTS; attempt++) {
-      const rows = await this.outboxRows(runId, events);
+      const rows = await this.outboxRows(
+        runId,
+        events,
+        attempt === 0 ? tail : undefined,
+      );
       const reserved = await this.prisma.outboxEvent.createMany({
         data: rows.slice(0, 1),
         skipDuplicates: true,
@@ -2497,6 +2796,7 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
   /** Move a row to the DLQ and clear any legacy stamp and delivery claim. */
   async moveOutboxEventToDLQ(id: string): Promise<void> {
     await this.prisma.outboxEvent.update({
+      select: { id: true },
       where: { id },
       data: { dlqAt: new Date(), publishedAt: null, deliveryClaim: null },
     });
@@ -2565,7 +2865,10 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
       if (count > 0) return { status: "acquired" };
     } else {
       try {
-        await this.prisma.idempotencyKey.create({ data: row });
+        await this.prisma.idempotencyKey.create({
+          data: row,
+          select: { id: true },
+        });
         return { status: "acquired" };
       } catch (error: any) {
         if (!isUniqueViolation(error)) {
@@ -2688,6 +2991,24 @@ export class PrismaWorkflowPersistence implements WorkflowPersistence {
         }),
       },
     });
+  }
+
+  async releaseSignalWakeKeys(keys: readonly string[]): Promise<void> {
+    const commandType = SIGNAL_WAKE;
+    if (
+      !hasBaseReads(this, PrismaWorkflowPersistence.prototype, [
+        "releaseIdempotencyKey",
+      ])
+    ) {
+      for (const key of keys)
+        await this.releaseIdempotencyKey(key, commandType);
+      return;
+    }
+    for (let i = 0; i < keys.length; i += 400) {
+      await this.prisma.idempotencyKey.deleteMany({
+        where: { commandType, key: { in: keys.slice(i, i + 400) } },
+      });
+    }
   }
 
   // ============================================================================

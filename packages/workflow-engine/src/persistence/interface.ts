@@ -99,7 +99,7 @@ export interface PurgeableRun {
   id: string;
   workflowType: string;
   status: PurgeableRunStatus;
-  /** `WorkflowStage.id` of every stage record the run owns. */
+  /** Stage record IDs, optionally empty when includeStageRecordIds is false. */
   stageRecordIds: string[];
 }
 
@@ -134,6 +134,8 @@ export const RUN_WRITE_LEASE_MS = 60_000;
  * keeps a writer admitted after the run ended from writing into an erasure.
  */
 export const RUN_ERASURE_COMMAND = "run.erase";
+/** Idempotency type of a signal's wake. Purge releases these keys. */
+export const SIGNAL_WAKE = "step.signal.wake";
 
 export interface WorkflowRunRecord {
   id: string;
@@ -389,6 +391,19 @@ export interface AICallRecord {
   metadata: unknown | null;
 }
 
+/**
+ * Optional hints to reduce work when the caller inspects only a subset
+ * of the jobs. Older transports may return every row, so callers still
+ * check the identifiers and statuses. With includePayload false adapters
+ * can return an empty payload and skip resolving any spilled data.
+ */
+export interface JobReadOptions {
+  includePayload?: boolean;
+  jobId?: string;
+  stageId?: string;
+  statuses?: readonly Status[];
+}
+
 export interface JobRecord {
   id: string;
   createdAt: Date;
@@ -597,9 +612,8 @@ export interface CreateAnnotationInput {
 
 /**
  * Filters for `listAnnotations`. All filters are AND-combined.
- * `keyPrefix` is implemented with `startsWith` (Postgres uses the
- * `(workflowRunId, key)` index; SQLite may table-scan unless the engine
- * branches to GLOB — see PrismaWorkflowPersistence).
+ * The Prisma adapter escapes wildcard characters in `keyPrefix`.
+ * See sql/read-indexes.*.sql for dialect-specific prefix indexes.
  */
 export interface AnnotationFilters {
   key?: string;
@@ -849,8 +863,17 @@ export interface PersistenceCore {
    */
   updateRun(id: string, data: UpdateRunInput): Promise<void>;
   getRun(id: string): Promise<WorkflowRunRecord | null>;
+  /** Projection for synthesizing annotations from pre-0.8 runs. */
+  getLegacyRunMetadata?(
+    id: string,
+  ): Promise<Pick<WorkflowRunRecord, "id" | "metadata" | "createdAt"> | null>;
   getRunStatus(id: string): Promise<Status | null>;
-  getStuckRuns(stuckSince: Date): Promise<WorkflowRunRecord[]>;
+  /** A reap sweep may omit runs with a SUSPENDED deadline after stuckSince,
+   * provided they have no PENDING stage whose missing job might need repair. */
+  getStuckRuns(
+    stuckSince: Date,
+    options?: { skipWaiting?: boolean },
+  ): Promise<WorkflowRunRecord[]>;
 
   /** Terminal runs are listed first, then live runs, up to the batch limit. */
   listTenantRunsForPurge?(tenantId: string, limit: number): Promise<string[]>;
@@ -913,6 +936,7 @@ export interface PersistenceCore {
     cutoff: Date,
     statuses: readonly PurgeableRunStatus[],
     limit: number,
+    options?: { includeStageRecordIds?: boolean },
   ): Promise<PurgeableRun[]>;
 
   /**
@@ -963,6 +987,16 @@ export interface PersistenceCore {
      */
     serves?: readonly ServedDefinition[];
   }): Promise<WorkflowRunRecord | null>;
+
+  /** Same eligibility, ordering and locking as repeated claimNextPendingRun.
+   * Return undefined to delegate to the single-claim path. */
+  claimPendingRuns?(
+    limit: number,
+    options: {
+      now: Date;
+      serves?: readonly ServedDefinition[];
+    },
+  ): Promise<WorkflowRunRecord[] | undefined>;
 
   // Definition versioning
 
@@ -1039,6 +1073,17 @@ export interface PersistenceCore {
   getActiveWorkStats?(now: Date): Promise<ActiveWorkStats>;
 
   // WorkflowStage operations
+  /** Optional fast path inside the run transaction for a group of new PENDING
+   * stages of one run. Return the stage IDs inserted. The kernel upserts
+   * each remaining stage to preserve the existing version and status checks. */
+  insertPendingStages?(
+    stages: readonly CreateStageInput[],
+    mode: "create" | "upsert",
+  ): Promise<ReadonlySet<string>>;
+  /** Optional projection of getStagesByRun(runId, {status:"COMPLETED", orderBy:"asc"}). */
+  getCompletedStageOutputs?(
+    runId: string,
+  ): Promise<Pick<WorkflowStageRecord, "stageId" | "outputData">[]>;
   createStage(data: CreateStageInput): Promise<WorkflowStageRecord>;
   upsertStage(data: UpsertStageInput): Promise<WorkflowStageRecord>;
   updateStage(id: string, data: UpdateStageInput): Promise<void>;
@@ -1250,6 +1295,8 @@ export interface PersistenceCore {
     commandType: string,
     acquiredAt?: Date,
   ): Promise<void>;
+  /** Unconditional removal of exact signal wake keys during age retention. */
+  releaseSignalWakeKeys?(keys: readonly string[]): Promise<void>;
 }
 
 // ============================================================================
@@ -1495,7 +1542,7 @@ export interface JobQueue {
    */
   getJobsByWorkflowRun(
     workflowRunId: string,
-    options?: { includePayload?: boolean },
+    options?: JobReadOptions,
   ): Promise<JobRecord[]>;
 
   /**

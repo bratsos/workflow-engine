@@ -130,7 +130,12 @@ async function assertReads(
 ) {
   expect(Object.keys(bound.queue)).toEqual(["getJobsByWorkflowRun"]);
   expect(Object.keys(bound.ledger).sort()).toEqual(["get", "list"]);
-  expect(Object.keys(bound.blob).sort()).toEqual(["get", "has", "list"]);
+  expect(Object.keys(bound.blob).sort()).toEqual([
+    "get",
+    "getMany",
+    "has",
+    "list",
+  ]);
   expect(Object.keys(bound.logger)).toEqual(["getStats"]);
   const jobs = await bound.queue.getJobsByWorkflowRun!(records.run.id);
   expect(jobs).toHaveLength(1);
@@ -143,6 +148,9 @@ async function assertReads(
   expect(await bound.ledger.get!(records.stage.id, "missing")).toBeNull();
   expect(await bound.ledger.list!(records.stage.id)).toEqual([step]);
   expect(await bound.blob.get!("reads/direct")).toEqual({ value: "blob" });
+  expect(await bound.blob.getMany!(["reads/direct", "missing"])).toEqual(
+    new Map([["reads/direct", { value: "blob" }]]),
+  );
   expect(await bound.blob.has!("reads/direct")).toBe(true);
   expect(await bound.blob.has!("missing")).toBe(false);
   expect(await bound.blob.list!("reads/")).toEqual(["reads/direct"]);
@@ -267,6 +275,7 @@ describe(`SQLite ${major} transaction read capabilities`, () => {
       () => retained.ledger.get!(records.stage.id, "step"),
       () => retained.ledger.list!(records.stage.id),
       () => retained.blob.get!("reads/direct"),
+      () => retained.blob.getMany!(["reads/direct"]),
       () => retained.blob.has!("reads/direct"),
       () => retained.blob.list!("reads/"),
       () => retained.logger.getStats!("reads."),
@@ -386,7 +395,7 @@ describe(`SQLite ${major} transaction read capabilities`, () => {
     },
   );
 
-  it("serves 100 concurrent transaction callbacks through all seven reads", async () => {
+  it("serves 100 concurrent transaction callbacks through all eight reads", async () => {
     const records = await seed(persistence, configured);
     await Promise.all(
       Array.from({ length: 100 }, () =>
@@ -400,10 +409,12 @@ describe(`SQLite ${major} transaction read capabilities`, () => {
             bound.blob.has!("reads/direct"),
             bound.blob.list!("reads/"),
             bound.logger.getStats!("reads."),
+            bound.blob.getMany!(["reads/direct"]),
           ]);
           expect(values[0]).toHaveLength(1);
           expect(values[4]).toBe(true);
           expect(values[6]).toMatchObject({ totalCalls: 1 });
+          expect(values[7].get("reads/direct")).toEqual({ value: "blob" });
         }),
       ),
     );

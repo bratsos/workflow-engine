@@ -433,7 +433,7 @@ beforeEach(() => {
 });
 ```
 
-## Conformance Suites for Custom Adapters (v0.11+)
+## Conformance Suites for Custom Adapters
 
 If you implement `WorkflowPersistence`, `JobQueue`, `AICallLogger`, or `StepLedger` yourself (a non-Prisma database, a queue product, etc.), validate it against the same behavior the built-in Prisma and in-memory adapters are tested with, instead of hand-rolling parity tests:
 
@@ -492,14 +492,16 @@ persistenceConformanceSuite("MyCustomPersistence (real database)", () => {
   const adapter = new MyCustomPersistence(pool);
   return Object.assign(adapter, {
     reset: async () => {
-      await pool.query(`TRUNCATE TABLE workflow_runs, workflow_stages CASCADE`);
+      await resetIsolatedTestDatabase(pool);
     },
   });
 }, api);
 ```
 
+Implement `resetIsolatedTestDatabase` against a disposable test database with the engine schema. Clear all fixture rows between cases, including jobs, idempotency records, outbox rows and blobs that can survive run deletion. Keep each parallel test worker on a separate database or schema.
+
 **FK-safe seeding convention:** before creating any stage, log, artifact, or annotation row, the suite seeds a parent `WorkflowRun` row first if one doesn't already exist for the referenced run id. Real schemas (e.g. Postgres) enforce a mandatory foreign key from those child tables to their parent run, even though an in-memory fake might not care -- your adapter needs to actually support that FK relationship (accept the parent row the suite seeds) for the suite to pass cleanly.
 
-**`StepLedger` patch semantics.** `stepLedgerConformanceSuite` pins the one rule every field of a `StepRecordPatch` follows: a key that is absent -- or present holding `undefined`, which is what a spread of an optional property produces -- leaves that column alone, and any other value, **`null` included**, is written. `{ result: null }` is how a step records "completed, with no value", so it has to overwrite whatever the row held; an adapter that skips the write leaves the previous attempt's result in place, and because a re-run can preserve a step row rather than delete it, every later replay reads that stale value back. The suite also covers insert-if-absent `claim` (a second claim returns the stored row, not the one passed in), `compareAndSet` with and without a pinned attempt (an omitted `expected.attempt` matches any attempt), seq-ordered `list`, and the optional `clearExcept`, which is skipped rather than failed when your implementation does not provide it. `WorkflowPersistence` gained `listRunsForPurge` and `deleteRun` (for `run.purge`) and the four definition-versioning methods; `JobQueue` gained fenced acknowledgements, `deleteByRunAndStages`, idempotent `enqueueParallel` and the optional `defer` / `expireRunawayJobs` — all in the suites.
+**`StepLedger` patch semantics.** `stepLedgerConformanceSuite` pins the one rule every field of a `StepRecordPatch` follows: a key that is absent -- or present holding `undefined`, which is what a spread of an optional property produces -- leaves that column alone, and any other value, **`null` included**, is written. `{ result: null }` is how a step records "completed, with no value", so it has to overwrite whatever the row held; an adapter that skips the write leaves the previous attempt's result in place, and because a re-run can preserve a step row rather than delete it, every later replay reads that stale value back. The suite also covers insert-if-absent `claim` (a second claim returns the stored row, not the one passed in), `compareAndSet` with and without a pinned attempt (an omitted `expected.attempt` matches any attempt), seq-ordered `list`, and the optional `clearExcept`, which is skipped rather than failed when your implementation does not provide it. The `WorkflowPersistence` suite covers `listRunsForPurge` and `deleteRun` (for `run.purge`) and the four definition-versioning methods and the `JobQueue` suite covers fenced acknowledgements, `deleteByRunAndStages`, idempotent `enqueueParallel` and the optional `defer` / `expireRunawayJobs`.
 
 Run it like any other test file (`vitest run my-adapter.conformance.test.ts`). A failing case points at a specific behavior your adapter diverges on -- e.g. version-bump semantics, suspended-readiness ordering, or retry defaults -- the same semantics the built-in Prisma/in-memory adapters are held to. This isn't just a convenience for third-party adapter authors: `PrismaWorkflowPersistence`/`PrismaJobQueue`/`PrismaAICallLogger`/`PrismaStepLedger` are validated with the exact same suites against a real Postgres database in this repo's own CI (each factory attaching `reset` the same way as the example above), not just against the in-memory fakes.

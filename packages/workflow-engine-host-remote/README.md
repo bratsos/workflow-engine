@@ -18,7 +18,7 @@ A "heavy" stage (CPU-intensive transcoding, LLM inference, batch embedding, etc.
 npm install @bratsos/workflow-engine-host-remote@alpha
 ```
 
-Name the `alpha` tag, next to `@bratsos/workflow-engine@alpha`: a bare install resolves `latest`, which is a 0.x host built for the 0.13 engine.
+Pair this host with `@bratsos/workflow-engine@alpha`. Verify that the host depends on the engine version your application uses.
 
 ## Quickstart — in-process model (dev / tests)
 

@@ -1,6 +1,7 @@
 # Stage Definitions
+## EnhancedStageContext
 
-Complete API reference for `defineStage` — sync stages and the legacy `mode: "async-batch"` shape. (`defineAsyncBatchStage` was removed from the root entry at 1.0; see below.)
+Use `defineStage` for synchronous execution and `mode: "async-batch"` for stages that suspend and resume through `checkCompletion`.
 
 ## defineStage
 
@@ -50,13 +51,13 @@ export const myStage = defineStage<MyContext>()({
 });
 ```
 
-This is the recommended way to fix `TContext` explicitly. The alternative — spelling out all five generics positionally, `defineStage<TId, TInput, TOutput, TConfig, TContext>({...})` — is `@deprecated`: it's verbose, and TypeScript can't infer a subset from the middle of a generic list, so it silently loses `TId` string-literal inference if any of the five are mistyped. The curried form only ever requires the one generic TypeScript truly can't infer on its own, and it accepts both stage shapes (`defineStage<TContext>()({ mode: "async-batch", ... })` works too).
+The curried form preserves the literal stage ID and works for both stage modes, including `defineStage<TContext>()({ mode: "async-batch", ... })`.
 
 When you build the workflow with `defineWorkflow(id, { input }).stage(id, definition)`, the context is inferred from the earlier stages and no generic is needed at all — see [02-workflow-builder.md](02-workflow-builder.md) and [12-durable-steps.md](12-durable-steps.md#the-builder).
 
-## Async-batch mode (legacy)
+## Async-batch mode
 
-A stage with `mode: "async-batch"` can suspend execution and resume later through `checkCompletion`. **For new code prefer durable steps** — `ctx.step.waitFor` / `ctx.step.ai.map(id, items, { policy: "batch" })` inside a plain sync stage — which keep the batch bookkeeping in the step ledger (see [12-durable-steps.md](12-durable-steps.md)). The `defineAsyncBatchStage` export was removed from the root and `/client` entries at 1.0; the mode itself still runs, written as `defineStage({ mode: "async-batch", ... })`:
+Prefer [durable steps](12-durable-steps.md) for new workflows. `ctx.step.waitFor` and `ctx.step.ai.map` with `policy: "batch"` persist their state in the step ledger. Use the following shape when implementing stage-level polling with `checkCompletion`.
 
 ```typescript
 import { defineStage } from "@bratsos/workflow-engine";
@@ -122,7 +123,7 @@ schemas: {
   // ...
   config: z.object({
     // Required config
-    apiKey: z.string(),
+    projectId: z.string(),
 
     // Optional with default
     maxRetries: z.number().default(3),
@@ -140,7 +141,8 @@ schemas: {
 }
 ```
 
-## EnhancedStageContext
+Run configuration is persisted and can be copied into job payloads. Keep it small. Resolve credentials through a provider resolver and pass large input by a shared storage key.
+
 
 The context object passed to `execute()`:
 
@@ -168,8 +170,8 @@ interface EnhancedStageContext<TInput, TConfig, TContext> {
   aiLogger: AICallLogger;          // The logger behind ctx.ai
   abortSignal: AbortSignal;        // Aborted on run.cancel or a lost job lease; reason is a StageAbortedError
   onProgress: (update: {           // Progress reporting; stageId/stageName
-    stageId?: string;              // auto-fill from the current stage as of
-    stageName?: string;            // v0.11 (pass them to override)
+    stageId?: string;              // Defaults to the current stage ID
+    stageName?: string;            // Defaults to the current stage name
     progress: number;
     message: string;
     details?: Record<string, unknown>;
@@ -184,7 +186,7 @@ interface EnhancedStageContext<TInput, TConfig, TContext> {
 }
 ```
 
-`step`, `ai`, `aiLogger` and `abortSignal` are always present as of 1.0 (a hand-built context must supply them; `createStepApi()` from `@bratsos/workflow-engine/kernel` builds a ledger-less `step`, and `new AbortController().signal` is a signal that never fires). Without `createKernel({ stepLedger })` every `ctx.step.*` call throws `StepLedgerNotConfiguredError`; without `createKernel({ services: { aiLogger } })` touching `ctx.ai` throws `AIServicesNotConfiguredError`. There is no `ctx.attempt`: read `WorkflowStage.attempt` through `ctx.stageRecordId` if you need it.
+`step`, `ai`, `aiLogger` and `abortSignal` are always present (a hand-built context must supply them; `createStepApi()` from `@bratsos/workflow-engine/kernel` builds a ledger-less `step`, and `new AbortController().signal` is a signal that never fires). Without `createKernel({ stepLedger })` every `ctx.step.*` call throws `StepLedgerNotConfiguredError`; without `createKernel({ services: { aiLogger } })` touching `ctx.ai` throws `AIServicesNotConfiguredError`. There is no `ctx.attempt`: read `WorkflowStage.attempt` through `ctx.stageRecordId` if you need it.
 
 ### Using require() and optional()
 
@@ -207,7 +209,7 @@ async execute(ctx) {
 
 ### Logging
 
-`ctx.log` / `ctx.onLog` return `void` (1.0): the entry is handed to persistence without waiting. Awaiting them still compiles but does nothing.
+`ctx.log` and `ctx.onLog` return `void`. They hand entries to persistence without waiting. Log milestones and summaries to keep the volume of durable rows manageable.
 
 ```typescript
 async execute(ctx) {
@@ -295,13 +297,9 @@ interface SimpleSuspendedResult {
   suspended: true;                  // Required marker
   state: {
     batchId: string;               // Required: external job ID
-    submittedAt?: string;          // Optional: ISO timestamp; defaults to now (deprecated in favour of pollConfig; back-filled for checkCompletion)
-    pollInterval?: number;         // Optional: ms between checks; defaults to pollConfig.pollInterval or 30s (deprecated, same)
-    maxWaitTime?: number;          // Optional: max wait ms; defaults to pollConfig.maxWaitTime or 24h (deprecated, same)
     metadata?: Record<string, unknown>;  // Optional: custom data (e.g. batchRefs)
-    // `apiKey` was removed from the suspended state at 1.0 -- inject credentials through BatchOptions / providerResolver instead
   };
-  pollConfig?: {                    // Optional (v0.11+): derived from `state` when omitted
+  pollConfig?: {                    // Optional scheduling overrides
     pollInterval: number;          // ms between polls
     maxWaitTime: number;           // max total wait
     nextPollAt: Date;              // first poll time
@@ -310,7 +308,7 @@ interface SimpleSuspendedResult {
 }
 ```
 
-As of v0.11, only `state.batchId` is required — `pollConfig` (including `nextPollAt`) is derived automatically from `state.pollInterval` / `state.maxWaitTime` (or the 30s/24h defaults) when omitted.
+Only `state.batchId` is required in `state`. Without timing overrides, the engine derives the first poll time using a 30-second interval and a 24-hour maximum wait.
 
 ### Example
 
@@ -333,12 +331,8 @@ async execute(ctx) {
     suspended: true,
     state: {
       batchId,
-      submittedAt: new Date().toISOString(),
-      pollInterval: 60000,
-      maxWaitTime: 3600000,
       metadata: { requestCount: requests.length },
     },
-    // pollConfig is optional — this override is equivalent to the derived default
     pollConfig: {
       pollInterval: 60000,
       maxWaitTime: 3600000,
@@ -393,8 +387,8 @@ interface CheckCompletionContext<TConfig> {
   stageId: string;
   stageRecordId?: string;          // For AI logging context
   config: TConfig;
-  step: StepApi;                   // 1.0: same ledger rows execute() writes (scoped to this stage record)
-  ai: AIHelper;                    // 1.0: scoped AIHelper, lazy
+  step: StepApi;                   // same ledger rows execute() writes (scoped to this stage record)
+  ai: AIHelper;                    // scoped AIHelper, lazy
   aiLogger: AICallLogger;
   onLog: LogFunction;              // returns void
   log: LogFunction;                // Alias for onLog
@@ -403,7 +397,7 @@ interface CheckCompletionContext<TConfig> {
 }
 ```
 
-`step`, `ai` and `aiLogger` are required on a hand-built `CheckCompletionContext` as of 1.0, exactly as on `StageContext`.
+`step`, `ai` and `aiLogger` are required on a hand-built `CheckCompletionContext`, exactly as on `StageContext`.
 
 ## Complete Examples
 
@@ -497,51 +491,39 @@ const classificationStage = defineStage({
 });
 ```
 
-### Batch Processing Stage (legacy async-batch mode)
+### Batch processing with stage-level polling
 
 ```typescript
-const batchEmbeddingStage = defineStage({
-  id: "batch-embeddings",
-  name: "Batch Embeddings",
+const batchSummaryStage = defineStage({
+  id: "batch-summaries",
+  name: "Batch Summaries",
   mode: "async-batch",
   dependencies: ["data-extraction"],
 
   schemas: {
     input: "none",
     output: z.object({
-      embeddings: z.array(z.object({
-        sectionId: z.number(),
-        vector: z.array(z.number()),
-      })),
+      summaries: z.array(z.object({ id: z.string(), text: z.string() })),
     }),
     config: z.object({
-      model: z.string().default("text-embedding-004"),
+      model: z.string(),
     }),
   },
 
   async execute(ctx) {
-    // Check for resume
-    if (ctx.resumeState) {
-      const cached = await ctx.storage.load(ctx.storage.getStageKey(ctx.stageId, "embeddings-result"));
-      if (cached) return { output: cached };
-    }
-
     const extraction = ctx.require("data-extraction");
     const texts = extraction.sections.map(s => s.content);
 
     // Submit batch
     const batch = ctx.ai.batch(ctx.config.model, "google");
     const handle = await batch.submit(
-      texts.map((text, i) => ({ id: `section-${i}`, prompt: text }))
+      texts.map((text, i) => ({ id: `section-${i}`, prompt: `Summarize this section. ${text}` }))
     );
 
     return {
       suspended: true,
       state: {
         batchId: handle.id,
-        submittedAt: new Date().toISOString(),
-        pollInterval: 30000,
-        maxWaitTime: 1800000,
         metadata: {
           sectionCount: texts.length,
           batchRefs: handle.refs,
@@ -562,19 +544,16 @@ const batchEmbeddingStage = defineStage({
 
     if (status.status === "completed") {
       const results = await batch.getResults(state.batchId, state.metadata);
-      const embeddings = results.map((r, i) => ({
-        sectionId: i,
-        vector: r.result as number[],
-      }));
-
-      // Cache for resume
-      await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "embeddings-result"), { embeddings });
-
-      return { ready: true, output: { embeddings } };
+      const summaries = [];
+      for (const result of results) {
+        if (result.status === "failed") return { ready: false, error: result.error };
+        summaries.push({ id: result.id, text: result.result });
+      }
+      return { ready: true, output: { summaries } };
     }
 
     if (status.status === "failed") {
-      return { ready: false, error: "Batch embedding failed" };
+      return { ready: false, error: "Batch summarization failed" };
     }
 
     return { ready: false, nextCheckIn: 30000 };

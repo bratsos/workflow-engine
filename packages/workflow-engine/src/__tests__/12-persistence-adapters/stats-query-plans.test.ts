@@ -46,10 +46,11 @@
  *   dispatches use a dense run and a backlog of 28,000 independent runs.
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createKernel } from "../../kernel/index.js";
 import { InMemoryBlobStore } from "../../kernel/testing/index.js";
@@ -94,7 +95,7 @@ const STATS: Expectation[] = [
     name: "stages by status",
     matches: (sql) =>
       sql.includes("workflow_stages") && !sql.includes("nextPollAt"),
-    index: "workflow_stages_status_idx",
+    index: "workflow_stages_status_nextPollAt_idx",
   },
   {
     // Either index serves it and neither reads terminal rows in bulk: the
@@ -105,7 +106,7 @@ const STATS: Expectation[] = [
     name: "due suspended stages",
     matches: (sql) =>
       sql.includes("workflow_stages") && sql.includes("nextPollAt"),
-    index: "workflow_stages_(status|nextPollAt)_idx",
+    index: "workflow_stages_(status_nextPollAt|nextPollAt)_idx",
   },
   {
     name: "jobs by status and oldest pending",
@@ -695,6 +696,102 @@ describe.skipIf(!sqlite && !databaseUrl)(
       if (directory) await rm(directory, { recursive: true, force: true });
     });
 
+    it.skipIf(sqlite)(
+      "builds served definitions once behind a deep unserved queue",
+      async () => {
+        // Run the adapter's parameterized claim on an isolated copy. Distinct
+        // creation times put 9,900 unserved jobs before the first eligible job.
+        const db = new Client({ connectionString: databaseUrl });
+        await db.connect();
+        try {
+          await db.query("BEGIN");
+          await db.query(`
+          CREATE TEMP TABLE job_queue (LIKE public.job_queue INCLUDING ALL);
+          INSERT INTO job_queue (id,"createdAt","updatedAt","workflowRunId","stageId",status,priority,payload,"workflowId")
+          SELECT n::text, now() + n * interval '1 second', now(), n::text, 's', 'PENDING', 1,
+                 jsonb_build_object('_workflowId', 'wf'||n, '_definitionVersion', 'v2'), 'wf'||n
+          FROM generate_series(1,10000) AS n;
+          ANALYZE job_queue;
+          GRANT SELECT, UPDATE ON job_queue TO "${plannerRole}";
+          SET LOCAL ROLE "${plannerRole}";
+        `);
+          let explanation = "";
+          const probe = createPrismaJobQueue({
+            async $queryRaw(parts: TemplateStringsArray, ...values: unknown[]) {
+              const sql = parts.reduce((s, part, i) => s + "$" + i + part);
+              const plan = await db.query(
+                "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) " + sql,
+                values,
+              );
+              explanation = plan.rows
+                .map((row) => row["QUERY PLAN"])
+                .join("\n");
+              return [];
+            },
+          } as any);
+          await probe.dequeue({
+            serves: Array.from({ length: 100 }, (_, i) => ({
+              workflowId: `wf${9901 + i}`,
+              version: "v2",
+            })),
+          });
+          const scans = explanation
+            .split("\n")
+            .filter((line) => line.includes("Function Scan"));
+          expect(scans.length, explanation).toBeGreaterThan(0);
+          for (const scan of scans)
+            expect(scan, explanation).toMatch(/loops=1\b/);
+          expect(
+            (
+              await db.query(
+                "SELECT id FROM job_queue WHERE status = 'RUNNING'",
+              )
+            ).rows,
+          ).toEqual([{ id: "9901" }]);
+        } finally {
+          await db.query("ROLLBACK");
+          await db.end();
+        }
+      },
+    );
+
+    it("offers indexed paths for literal AI topic ranges and legacy batch IDs", async () => {
+      const databaseType = sqlite ? "sqlite" : "postgresql";
+      const logger = createPrismaAICallLogger(client, { databaseType });
+      const ddl = await readFile(
+        new URL(
+          `../../../sql/read-indexes.${databaseType}.sql`,
+          import.meta.url,
+        ),
+        "utf8",
+      );
+      for (const statement of ddl.split(";").filter((sql) => sql.trim()))
+        await client.$executeRawUnsafe(statement);
+      await quiet(100);
+      statements.length = 0;
+      await logger.getStats("sparse/%_");
+      await logger.isRecorded("sparse-batch");
+      await quiet(100);
+      const stats = statements.find(
+        (s) => s.sql.includes("ai_calls") && /GROUP BY/i.test(s.sql),
+      );
+      const batch = statements.find(
+        (s) => s.sql.includes("ai_calls") && /EXISTS/i.test(s.sql),
+      );
+      expect(stats?.sql).toContain('SUM("inputTokens")');
+      expect(batch).toBeDefined();
+      // Prove the range can be sought. Under C collation PostgreSQL may
+      // choose its plain btree over the optional pattern_ops index.
+      expect(await plan(stats!, true)).toMatch(
+        sqlite
+          ? /ai_calls_topic_prefix_idx.*topic>.*topic</
+          : /Index Cond: .*topic.*>=.*topic.*</,
+      );
+      const lookup = await plan(batch!, true);
+      expect(lookup).toContain("ai_calls_metadata_batch_idx");
+      expect(lookup).toMatch(/ai_calls_batch(Id|_request)/);
+    });
+
     it("plans tenant totals and label grouping using the tenant and period index at 0, 10k and 100k rows", async () => {
       const logger = createPrismaAICallLogger(client, {
         databaseType: sqlite ? "sqlite" : "postgresql",
@@ -796,6 +893,15 @@ describe.skipIf(!sqlite && !databaseUrl)(
     // depend on row counts and is what a database nobody ANALYZEd gets.
     describe.skipIf(sqlite)("after ANALYZE", () => {
       beforeAll(async () => {
+        // With only six events and a single publication timestamp, PostgreSQL
+        // 18 can choose a skip scan on (publishedAt, dlqAt, ...) for the DLQ
+        // count. Give the indexes distinct costs while keeping the DLQ tiny.
+        await client.$executeRawUnsafe(`
+          INSERT INTO "outbox_events" (id, "workflowRunId", sequence, "eventType", payload, "causationId", "occurredAt", "publishedAt")
+          SELECT 'published-' || g, 'plan-history', g, 'e', '{}'::jsonb, 'c',
+                 now() - g * interval '1 minute', now() - g * interval '1 minute'
+          FROM generate_series(1, 512) g
+        `);
         await client.$executeRawUnsafe("ANALYZE");
       });
       it("serves every stats query from its index", () => expectStatsPlans());
@@ -1083,6 +1189,38 @@ describe.skipIf(!sqlite && !databaseUrl)(
               );
             },
           );
+
+          it("seeks a small age purge page in each terminal status", async () => {
+            const dialect = sqlite ? "sqlite" : "postgresql";
+            const script = await readFile(
+              new URL(
+                `../../../sql/retention-indexes.${dialect}.sql`,
+                import.meta.url,
+              ),
+              "utf8",
+            );
+            const ddl = script
+              .split(";")
+              .find((sql) => sql.includes("workflow_runs_purge_idx"));
+            await client.$executeRawUnsafe(ddl!);
+            const captured = await record(async () => {
+              const rows = await persistence.listRunsForPurge(
+                new Date("2099-01-01T00:00:00Z"),
+                ["COMPLETED", "FAILED", "CANCELLED"],
+                8,
+                { includeStageRecordIds: false },
+              );
+              expect(rows).toHaveLength(8);
+            });
+            expect(captured).toHaveLength(1);
+            const query = captured[0]!;
+            const explanation = await plan(query, false);
+            expect(
+              explanation.match(/workflow_runs_purge_idx/g),
+              explanation,
+            ).toHaveLength(3);
+            if (!sqlite) expect(await buffers(query)).toBeLessThan(128);
+          });
         });
       }
     });
@@ -1439,7 +1577,7 @@ ${text}`;
                   sqlite ? /USE TEMP B-TREE/ : /Seq Scan|Aggregate/,
                 );
                 if (!sqlite) {
-                  expect(high).toMatch(/rows=1 loops=1/);
+                  expect(high).toMatch(/rows=1(?:\.0+)? loops=1/);
                   const buffers =
                     /Buffers: shared hit=(\d+)(?: read=(\d+))?/.exec(high);
                   expect(buffers).toBeTruthy();

@@ -448,6 +448,9 @@ export function createWorkflowConsole(
         }
         const detail = await reader.getRunDetail(runId, {
           stageEventsAfter: Math.floor(after),
+          ...(params.get("omitRunPayloads") === "1"
+            ? { omitRunPayloads: true }
+            : {}),
           ...(params.get("stageEventsOnly") === "1"
             ? { stageEventsOnly: true }
             : {}),

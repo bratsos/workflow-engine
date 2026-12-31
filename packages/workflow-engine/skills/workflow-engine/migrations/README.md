@@ -14,8 +14,6 @@ CI loads rows left in flight under every release from `1.0.0-alpha.13` through `
 
 When upgrading from an earlier alpha to `1.0.0-alpha.23` or later, check the [adapter and stage constant changes](migrate-0.13-to-1.0.md#upgrading-from-an-earlier-10-alpha). This also covers custom broker stores upgrading to remote host `0.3.0-alpha.10`.
 
-For the release introducing workflow job retry, lease, runaway and concurrency options, apply the [job runtime controls upgrade](job-runtime-controls.md).
-
 The router's job is to figure out **which migration guides to apply**, in order, given the version delta. The user should already have run their package manager's upgrade command before invoking this — if not, ask them to do that first or do it for them. See "Package manager reference" below for the right command per ecosystem.
 
 ## Step 0 — Detect the project layout
@@ -114,7 +112,7 @@ In monorepos, also confirm the user is in the right directory (root vs. a specif
 
 ## Step 2 — Detect the previous version
 
-Three strategies, in order of preference. **Bun users**: skip strategy 1 if the lockfile is `bun.lockb` (binary) — go straight to strategy 2 or 3.
+Four strategies, in order of preference. **Bun users**: skip strategy 1 if the lockfile is `bun.lockb` (binary) — go straight to strategy 2 or 3.
 
 ### Strategy 1 — Git diff on the lockfile (preferred)
 
@@ -194,11 +192,14 @@ If the user upgraded `0.7.0 → 0.9.0`, you need to apply migrations in order:
 1. `migrate-0.7-to-0.8.md`
 2. `migrate-0.8-to-0.9.md`
 
-Sort migration files by their source version (the `X.Y` part), filter to those whose source version is `>= previousVersion` and target version is `<= installedVersion`. Apply in ascending order. Compare versions numerically per segment, not as strings: `0.13` sorts after `0.9`, and `1.0` after `0.13`. A prerelease such as `1.0.0-alpha.12` counts as `1.0` — every alpha applies the same `migrate-0.13-to-1.0.md`, and a user moving between two 1.0 alphas re-reads it for the database checklist (the columns and indexes it lists were added across the alphas; every statement is idempotent, so re-running the checklist is safe).
+Compare major and minor numbers numerically. Apply each guide whose target is above the starting version and at or below the installed version, in order. For example, going from `0.7.3` to `0.9.0` crosses both the 0.8 and 0.9 boundaries.
 
-### Skipping over patch releases
+### Prereleases and patch releases
 
-We only ship migration guides at minor/major version bumps. If the user went `0.7.3 → 0.7.5`, there's nothing to migrate — that's a patch release and no schema/API changes apply. Confirm with the user that they don't see breaking behavior; otherwise, refer them to the changelog.
+Treat the 1.0 alphas as part of the 1.0 line for the major upgrade. Between alphas, check the [alpha changes](migrate-0.13-to-1.0.md#upgrading-from-an-earlier-10-alpha) and [database checklist](migrate-0.13-to-1.0.md#database-checklist) against the actual schema. Apply only missing changes. Check the target package and changelog for additional feature-specific steps even when no major or minor boundary was crossed.
+
+- For workflow retry, lease, runaway and concurrency settings, check [job runtime controls](job-runtime-controls.md).
+- When moving to a release that ships `sql/ordered-read-indexes.sql`, follow [ordered read indexes](migrate-0.13-to-1.0.md#ordered-read-indexes) after the table and column changes. It covers the four replacement indexes, terminal age index, verification and rollback.
 
 ## Step 5 — Walk through each migration
 
@@ -255,7 +256,7 @@ If the user hasn't run the upgrade yet, run it for them:
 | yarn berry | `yarn up @bratsos/workflow-engine` |
 | bun | `bun update @bratsos/workflow-engine --latest` |
 
-**Do not use these on a project that is on a 1.0 alpha** (`1.0.0-alpha.x`): `latest` is still the 0.13 line, so `@latest` and `--latest` move it back to 0.13.1. Name the tag instead, for the engine and for the hosts (`@bratsos/workflow-engine-host-node`, `-host-serverless`, `-host-remote`), and keep the console, whose `latest` is its current alpha, on a version that matches the engine's alpha exactly:
+Before applying a dist-tag, verify which version it resolves to. For a project tracking 1.0 alphas, use the `alpha` tag for the engine and host packages when that is the intended release line. Check each host’s engine dependency. Pin the console to the exact engine version required by its peer dependency.
 
 | Manager | Upgrade a 1.0 alpha to the newest alpha |
 |---|---|

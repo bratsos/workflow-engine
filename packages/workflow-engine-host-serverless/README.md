@@ -8,7 +8,7 @@ Platform-agnostic serverless host for the [`@bratsos/workflow-engine`](../workfl
 npm install @bratsos/workflow-engine-host-serverless@alpha
 ```
 
-Name the `alpha` tag, next to `@bratsos/workflow-engine@alpha`: a bare install resolves `latest`, which is a 0.x host built for the 0.13 engine.
+Pair this host with `@bratsos/workflow-engine@alpha`. Verify that the host depends on the engine version your application uses.
 
 ## Quick Start
 
@@ -16,7 +16,7 @@ Name the `alpha` tag, next to `@bratsos/workflow-engine@alpha`: a bare install r
 import { createKernel } from "@bratsos/workflow-engine/kernel";
 import { createServerlessHost } from "@bratsos/workflow-engine-host-serverless";
 
-const kernel = createKernel({ /* ... */ });
+const kernel = createKernel({ ...kernelOptions, jobTransport });
 
 const host = createServerlessHost({
   kernel,
@@ -48,7 +48,7 @@ Creates a new serverless host instance.
 | `jobAbsoluteTimeoutMs` | `number` | `3_600_000` | Absolute tier: a job claimed longer ago than this is failed terminally (`LEASE_ABSOLUTE_CAP`); `0` disables |
 | `jobHeartbeatIntervalMs` | `number` | `60_000` | How often `handleJob` dispatches `job.heartbeat` while the stage runs; it renews the lease and aborts `ctx.abortSignal` on cancel or lease loss |
 | `maxClaimsPerTick` | `number` | `10` | Max pending runs to claim per maintenance tick |
-| `serves` | `ServedDefinition[] \| "all"` | derived from registry | Which definition versions this host claims, dequeues and polls; `"all"` restores the pre-1.0 predicate |
+| `serves` | `ServedDefinition[] \| "all"` | derived from registry | Definition versions this host claims, dequeues and polls. `"all"` disables version filtering |
 | `maxSuspendedChecksPerTick` | `number` | `10` | Max suspended stages to poll per tick |
 | `maxOutboxFlushPerTick` | `number` | `100` | Max outbox events to flush per tick |
 | `retention` | `RetentionOptions` | off | `{ olderThanMs, statuses?, limit? }`: delete terminal runs through `run.purge` at the end of every tick |
@@ -69,18 +69,24 @@ Creates a new serverless host instance.
 The shape of a job message passed to `handleJob()`:
 
 ```typescript
+import type { JobRetryBackoff } from "@bratsos/workflow-engine";
+
 interface JobMessage {
   jobId: string;
   workflowRunId: string;
   workflowId: string;
   stageId: string;
   attempt: number;
-  maxAttempts?: number; // retry budget; defaults to 3
+  maxAttempts?: number; // retry budget, defaults to 3
+  retryPolicy?: JobRetryBackoff;
+  leaseMs?: number;
+  usesHostLease?: true;
+  startedAt?: Date;
   payload: Record<string, unknown>;
 }
 ```
 
-A message delivered through your own push queue may carry a spilled payload if you wrapped the transport with `createSpillingJobTransport`; resolve it first with `createPayloadSpill({ blobStore }).unpack(msg.payload)` (both from `@bratsos/workflow-engine/kernel`).
+Preserve the engine job ID, attempt and lease fields through delivery. Convert a serialized `startedAt` to a `Date`. A message delivered through your own push queue may carry a spilled payload if you wrapped the transport with `createSpillingJobTransport`; resolve it first with `createPayloadSpill({ blobStore }).unpack(msg.payload)` (both from `@bratsos/workflow-engine/kernel`).
 
 ### `JobResult`
 
@@ -95,7 +101,7 @@ interface JobResult {
   /** The job attempt that ran (1 on the first execution). */
   attempt?: number;
   maxAttempts?: number;
-  /** Backoff before the retry (2^attempt seconds), when `willRetry`. */
+  /** Delay before a retry, taking the configured backoff into account. */
   retryDelayMs?: number;
 }
 ```
@@ -120,8 +126,10 @@ interface MaintenanceTickResult {
   suspendedChecked: number;   // Suspended stages polled
   staleReleased: number;      // Stale leases re-queued (heartbeat tier)
   eventsFlushed: number;      // Outbox events published
+  outboxDeferred?: true;      // Delivery waits for the caller transaction
   stuckReaped: number;        // RUNNING runs failed for inactivity
   purged: number;             // Terminal runs deleted; 0 unless `retention` is set
+  pruned?: EnginePruneResult; // Counts for the configured retention clauses
   eventsFailed: number;       // Events the next flush will retry
   eventsDeadLettered: number; // Events that exhausted their retries (disjoint from eventsFailed)
   eventSinkStatus: "healthy" | "degraded";
@@ -171,7 +179,11 @@ export default {
     const host = createServerlessHost({ kernel, jobTransport, workerId: "cf-worker" });
 
     for (const msg of batch.messages) {
-      const result = await host.handleJob(msg.body);
+      const { startedAt, ...job } = msg.body;
+      const result = await host.handleJob({
+        ...job,
+        startedAt: startedAt == null ? undefined : new Date(startedAt),
+      });
 
       if (result.willRetry) {
         // The CF transport's fail() cannot re-enqueue: redeliver after the backoff.
@@ -192,6 +204,8 @@ export default {
 
 ### AWS Lambda (SQS + EventBridge)
 
+Here `transportSchedulesRetries` describes your transport’s `fail()` behavior. If it does not schedule retries, supply an idempotent `scheduleRetry` that respects the delay and delivers the next attempt. Propagate scheduling errors so the batch is retried.
+
 ```typescript
 import { createServerlessHost } from "@bratsos/workflow-engine-host-serverless";
 
@@ -200,8 +214,15 @@ export async function jobHandler(event) {
   const host = createServerlessHost({ kernel, jobTransport, workerId: "lambda-worker" });
 
   for (const record of event.Records) {
-    const msg = JSON.parse(record.body);
-    await host.handleJob(msg);
+    const { startedAt, ...job } = JSON.parse(record.body);
+    const result = await host.handleJob({
+      ...job,
+      startedAt: startedAt == null ? undefined : new Date(startedAt),
+    });
+    // Use the application’s retry scheduler only when fail() cannot re-enqueue.
+    if (result.willRetry && !transportSchedulesRetries) {
+      await scheduleRetry(record, result.retryDelayMs);
+    }
   }
 }
 
@@ -240,7 +261,7 @@ Unlike the Node host, the serverless host has **no loops, timers, or signal hand
 
 - **`processAvailableJobs(opts?)`** -- Dequeues up to `maxJobs` (default: 1) from the job transport and processes each via `handleJob`. Safe for edge runtimes with CPU limits.
 
-- **`runMaintenanceTick()`** -- Runs one bounded pass of all orchestration duties: `run.claimPending` (filtered by `serves`), `stage.pollSuspended`, `lease.reapStale` (both tiers), `outbox.flush`, `run.reapStuck`, and `run.purge` when `retention` is set. A run pinned to a definition version this build does not serve is left untouched for a host that does.
+- **`runMaintenanceTick()`** -- Runs one bounded pass of all orchestration duties: `run.claimPending` (filtered by `serves`), `stage.pollSuspended`, `lease.reapStale` (both tiers), `outbox.flush`, `run.reapStuck`, `engine.prune` when `prune` is set, and `run.purge` when `retention` is set. A run pinned to a definition version this build does not serve is left untouched for a host that does.
 
 - **Cancellation** -- `handleJob` dispatches `job.heartbeat` every `jobHeartbeatIntervalMs` while the stage runs; when the run is cancelled or the job lease is lost, the stage's `ctx.abortSignal` aborts with a `StageAbortedError` (`reason: "cancelled" | "lease-lost"`). Acknowledgements are fenced on `{ startedAt, attempt }`, so an invocation that outlived its lease writes nothing and reports `superseded`.
 

@@ -30,6 +30,7 @@ export async function handleJobHeartbeat(
     deps.persistence.getRunStatus(command.workflowRunId),
     deps.jobTransport.getJobsByWorkflowRun(command.workflowRunId, {
       includePayload: false,
+      jobId: command.jobId,
     }),
   ]);
   const job = jobs.find((row) => row.id === command.jobId);

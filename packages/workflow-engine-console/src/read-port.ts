@@ -428,6 +428,12 @@ export interface RunDetailOptions {
    * answer, so a reader that ignores it keeps working.
    */
   stageEventsOnly?: boolean;
+  /**
+   * Skip the run's input, output, config and metadata during catch-up.
+   * The built-in readers return null for those fields. This is a hint,
+   * not a redaction guarantee: a custom reader can ignore it.
+   */
+  omitRunPayloads?: boolean;
 }
 
 export interface ConsoleReadPort {

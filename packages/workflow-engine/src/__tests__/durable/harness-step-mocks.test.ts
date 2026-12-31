@@ -333,6 +333,7 @@ describe("createMockStepLedger forwarding", () => {
     listPendingWaits: true,
     clear: true,
     clearExcept: true,
+    clearForAgePurge: true,
     deleteForPurge: true,
   };
 
@@ -382,6 +383,10 @@ describe("createMockStepLedger forwarding", () => {
       async clear(_stageRecordId) {
         calls.push("clear");
       },
+      async clearForAgePurge() {
+        calls.push("clearForAgePurge");
+        return true;
+      },
       async deleteForPurge() {
         calls.push("deleteForPurge");
         return 0;
@@ -410,6 +415,7 @@ describe("createMockStepLedger forwarding", () => {
     await wrapper.listPendingWaits?.("stage-1");
     await wrapper.clear("stage-1");
     await wrapper.clearExcept?.("stage-1", ["step-1"]);
+    await wrapper.clearForAgePurge?.(["stage-1"], async () => {});
 
     await wrapper.deleteForPurge?.(
       "stage-1",

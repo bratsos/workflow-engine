@@ -2,6 +2,7 @@ import {
   StepResultNotSerializable,
   StepTimeoutError,
 } from "../../core/steps.js";
+import { SIGNAL_WAKE } from "../../persistence/interface.js";
 import type { StepSignalCommand, StepSignalResult } from "../commands.js";
 import type { KernelEvent } from "../events.js";
 import { toOutboxEvents } from "../helpers/outbox-events.js";
@@ -10,8 +11,7 @@ import { waitTimeoutPatch } from "../helpers/step-api.js";
 import type { HandlerResult, KernelDeps } from "../kernel.js";
 import type { StepLedger, StepRecord, WorkflowStageRecord } from "../ports.js";
 
-/** Idempotency type of a signal's wake. `run.purge` releases these keys. */
-export const SIGNAL_WAKE = "step.signal.wake";
+export { SIGNAL_WAKE };
 export const signalWakeKey = (stageRecordId: string, stepId: string) =>
   JSON.stringify([stageRecordId, stepId]);
 
@@ -65,7 +65,7 @@ export async function handleStepSignal(
   try {
     const erasing =
       !writer.held &&
-      Boolean(await deps.persistence.getRun(command.workflowRunId));
+      Boolean(await deps.persistence.getRunStatus(command.workflowRunId));
     const fenced = fenceRunWrites(deps, command.workflowRunId, writer);
     return await deliverSignal(
       command,

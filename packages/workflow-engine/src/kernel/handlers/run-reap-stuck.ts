@@ -25,7 +25,9 @@ export async function handleRunReapStuck(
     now -
     (command.staleLeaseThresholdMs ?? HOST_DEFAULTS.staleLeaseThresholdMs);
 
-  const stuckRuns = await deps.persistence.getStuckRuns(stuckSince);
+  const stuckRuns = await deps.persistence.getStuckRuns(stuckSince, {
+    skipWaiting: true,
+  });
   let failed = 0;
   let healed = 0;
 
@@ -52,6 +54,7 @@ export async function handleRunReapStuck(
 
     const jobs = await deps.jobTransport.getJobsByWorkflowRun(run.id, {
       includePayload: false,
+      statuses: ["PENDING", "RUNNING"],
     });
     if (
       jobs.some(

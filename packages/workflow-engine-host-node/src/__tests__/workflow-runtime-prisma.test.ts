@@ -433,6 +433,11 @@ describe.skipIf(!realDatabase)(
           where: { workflowId: capped.id },
           data: { workflowId: null },
         });
+        expect(
+          await first.jobTransport.getJobsByWorkflowRun(ids[0]!, {
+            includePayload: false,
+          }),
+        ).toMatchObject([{ workflowId: capped.id, payload: {} }]);
         await db.client.jobQueue.updateMany({
           where: { workflowRunId: oldest },
           data: { createdAt: new Date(0) },

@@ -17,8 +17,9 @@ endpoints:
 - **Provider batch APIs are durable steps.** `ctx.step.ai.map` submits to
   OpenAI Batch, Anthropic Message Batches, Google/Vertex batch or OpenRouter
   `:batch`, suspends and releases its lease, and resumes from the step ledger —
-  adopting an in-flight batch rather than paying for a second one after a
-  crash.
+  recovering provider work through its stored handle. If the process crashes
+  before saving the handle, adoption depends on provider support. Retrying
+  that submit can incur a second charge.
 - **Cost is a column, not a trace.** Tokens and cost land on
   `WorkflowRun.totalCost` in the same transaction as the stage that spent
   them, priced from the endpoint actually used (batch prices for a batch call,
@@ -61,7 +62,12 @@ pnpm test
 
 ## Documentation
 
-See the [package README](./packages/workflow-engine/README.md) for full API documentation and usage examples. The agent skill under `packages/workflow-engine/skills/workflow-engine/` carries the reference (durable steps, definition versioning, redrive, large payloads, the console) and the `migrate-0.13-to-1.0.md` upgrade guide.
+Start with the [package README](./packages/workflow-engine/README.md) or the
+[agent skill](./packages/workflow-engine/skills/workflow-engine/SKILL.md).
+See [database performance](./packages/workflow-engine/skills/workflow-engine/references/17-database-performance.md)
+for query indexes, polling and retention. Use the
+[migration router](./packages/workflow-engine/skills/workflow-engine/migrations/README.md)
+when changing engine versions.
 
 ## License
 
