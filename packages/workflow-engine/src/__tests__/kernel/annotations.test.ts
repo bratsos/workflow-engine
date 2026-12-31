@@ -13,7 +13,7 @@
  *  - `kernel.annotations.list` filter combinations + timeline ordering
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Decision } from "../../conventions/index.js";
 import {
@@ -694,8 +694,15 @@ describe("annotations: legacy metadata shim", () => {
     await persistence.updateRun(result.workflowRunId, {
       metadata: meta,
     } as never);
-    return { kernel, runId: result.workflowRunId };
+    return { kernel, persistence, runId: result.workflowRunId };
   }
+
+  it("skips the migration lookup for runs without legacy attributes", async () => {
+    const { kernel, persistence, runId } = await setupWithMetadata({});
+    const list = vi.spyOn(persistence, "listAnnotations");
+    expect(await kernel.annotations.list(runId)).toEqual([]);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
 
   it("synthesizes legacy.metadata.* virtual rows from WorkflowRun.metadata", async () => {
     const { kernel, runId } = await setupWithMetadata({

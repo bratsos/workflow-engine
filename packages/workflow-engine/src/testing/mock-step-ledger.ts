@@ -353,6 +353,14 @@ export function createMockStepLedger(
     };
   }
 
+  if (inner.clearForAgePurge) {
+    const clearForAgePurge = inner.clearForAgePurge.bind(inner);
+    ledger.clearForAgePurge = async (stageRecordIds, releaseSignals) => {
+      for (const id of stageRecordIds) track(id);
+      return clearForAgePurge(stageRecordIds, releaseSignals);
+    };
+  }
+
   if (inner.deleteForPurge) {
     const deleteForPurge = inner.deleteForPurge.bind(inner);
     ledger.deleteForPurge = async (stageRecordId, persistence) => {

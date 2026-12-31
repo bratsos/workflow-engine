@@ -23,6 +23,10 @@ export function withTransactionReads<T extends object>(
 
   const view = new Proxy(port, {
     get(target, key) {
+      // A scoped single-key reader may use a different connection or decoder.
+      // Never silently switch to a root batch reader in that scope.
+      if (key === "getMany" && !supplied.includes(key as keyof T))
+        return undefined;
       const source =
         supplied.includes(key as keyof T) &&
         typeof Reflect.get(reads, key) === "function"

@@ -36,6 +36,14 @@ export interface BlobPrismaClient
   workflowBlob: PrismaDelegate;
 }
 
+// Leave room under native SQLite's bind limit. Keep just one batch of
+// potentially large JSON payloads in the driver at a time.
+function* keyBatches(keys: readonly string[]) {
+  const unique = [...new Set(keys)];
+  for (let offset = 0; offset < unique.length; offset += 400)
+    yield unique.slice(offset, offset + 400);
+}
+
 export class PrismaBlobStore implements BlobStore {
   private readonly databaseType: "postgresql" | "sqlite";
 
@@ -54,6 +62,7 @@ export class PrismaBlobStore implements BlobStore {
       where: { key },
       create: { key, data: data as unknown },
       update: { data: data as unknown },
+      select: { key: true },
     });
   }
 
@@ -66,6 +75,23 @@ export class PrismaBlobStore implements BlobStore {
       throw new Error(`Blob not found: ${key}`);
     }
     return row.data;
+  }
+
+  async getMany(keys: readonly string[]): Promise<Map<string, unknown>> {
+    const result = new Map<string, unknown>();
+    // A decorator or subclass may implement decoding or access policy in get.
+    if (!hasBaseReads(this, PrismaBlobStore.prototype, ["get"])) {
+      for (const key of new Set(keys)) result.set(key, await this.get(key));
+      return result;
+    }
+    for (const batch of keyBatches(keys)) {
+      const rows = await this.prisma.workflowBlob.findMany({
+        where: { key: { in: batch } },
+        select: { key: true, data: true },
+      });
+      for (const { key, data } of rows) result.set(key, data);
+    }
+    return result;
   }
 
   async has(key: string): Promise<boolean> {
@@ -84,6 +110,23 @@ export class PrismaBlobStore implements BlobStore {
     return (
       (await this.prisma.workflowBlob.deleteMany({ where: { key } })).count > 0
     );
+  }
+
+  async deleteManyForPurge(keys: readonly string[]): Promise<number> {
+    let count = 0;
+    if (!hasBaseReads(this, PrismaBlobStore.prototype, ["deleteForPurge"])) {
+      for (const key of new Set(keys))
+        if (await this.deleteForPurge(key)) count++;
+      return count;
+    }
+    for (const batch of keyBatches(keys)) {
+      count += (
+        await this.prisma.workflowBlob.deleteMany({
+          where: { key: { in: batch } },
+        })
+      ).count;
+    }
+    return count;
   }
 
   async list(prefix: string): Promise<string[]> {
@@ -112,7 +155,12 @@ export class PrismaBlobStore implements BlobStore {
     return sqliteTransactionReads(persistence, this.prisma, (tx) => {
       // Keep custom reader policy and decoding on the configured port.
       if (
-        !hasBaseReads(this, PrismaBlobStore.prototype, ["get", "has", "list"])
+        !hasBaseReads(this, PrismaBlobStore.prototype, [
+          "get",
+          "getMany",
+          "has",
+          "list",
+        ])
       )
         return undefined;
       const reader = new PrismaBlobStore(
@@ -121,6 +169,7 @@ export class PrismaBlobStore implements BlobStore {
       );
       return {
         get: reader.get.bind(reader),
+        getMany: reader.getMany.bind(reader),
         has: reader.has.bind(reader),
         list: reader.list.bind(reader),
       };

@@ -1,12 +1,12 @@
--- Companion to contract.prisma: the six indexes whose columns have a sort
--- direction. A Prisma 8 contract cannot express one (the planner creates every
--- column ascending), but the engine's queries need them:
+-- PostgreSQL companion for the pinned Prisma 8 release candidate only.
+-- Prisma 6 and 7 and the rendered Prisma 8.0.1 contract specify the sort
+-- directions directly. Do not run these replacements for those schemas.
+-- The pinned RC contract declares each column ascending. Required ordering:
 --   workflow_runs / job_queue claim: ORDER BY priority DESC, "createdAt" ASC
 --   run lists: ORDER BY "createdAt" DESC, id DESC
 -- Without them a claim reads and sorts every PENDING row.
 --
--- A database created by Prisma 6 or 7 already has them: skip this file. For one
--- provisioned by Prisma 8, put the statements in the baseline migration instead
+-- For the release candidate, put the statements in the baseline migration instead
 -- of running them by hand: replace each `columns: [...]` of the matching
 -- `createIndex` with `expression: sql`<the column list below>``, then run the
 -- migration file with node to re-emit it. prisma-fixtures/v8 does exactly that.

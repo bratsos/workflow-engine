@@ -82,6 +82,31 @@ function createFakeHost(alreadyRunning = false) {
 }
 
 describe("runAndWait", () => {
+  it("polls only status until terminal and checks the full read for a racing redrive", async () => {
+    const persistence = {
+      ...createFakePersistence({ ticksBeforeTerminal: 2 }),
+      getRunStatus: vi
+        .fn(async () => "COMPLETED")
+        .mockResolvedValueOnce("RUNNING"),
+    };
+    const result = await runAndWait({
+      kernel: createFakeKernel() as any,
+      persistence,
+      host: createFakeHost() as any,
+      command: {
+        type: "run.create",
+        idempotencyKey: "poll",
+        workflowId: "test-workflow",
+        input: {},
+      },
+      pollIntervalMs: 1,
+    });
+    expect(result.status).toBe("COMPLETED");
+    expect(persistence.getRunStatus).toHaveBeenCalledTimes(3);
+    expect(persistence.getRun).toHaveBeenCalledTimes(2);
+    expect(persistence.getStagesByRun).toHaveBeenCalledTimes(1);
+  });
+
   it("creates a run, waits for completion, and returns result", async () => {
     const kernel = createFakeKernel();
     const persistence = createFakePersistence({ terminalStatus: "COMPLETED" });

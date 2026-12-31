@@ -135,6 +135,8 @@ export interface PayloadSpill {
   pack(key: string, value: unknown): Promise<unknown>;
   /** Resolve a `SpillRef` back to its value; pass anything else through. */
   unpack(value: unknown): Promise<unknown>;
+  /** Optional keyed batch read for lists. Omitted values go through unpack. */
+  getMany?(keys: readonly string[]): Promise<Map<string, unknown>>;
   /**
    * Best-effort delete of every spilled value under a key prefix, except
    * any key listed in `keep` or starting with one of `keepUnder`. The
@@ -176,11 +178,38 @@ export function createPayloadSpill(
     );
   }
 
+  async function unpack(value: unknown) {
+    if (!isSpillRef(value)) return value;
+    let blob: unknown;
+    try {
+      blob = await blobStore.get(value.key);
+    } catch (error) {
+      throw new SpilledPayloadUnavailableError(value.key, error);
+    }
+    if (blob === undefined || blob === null) {
+      throw new SpilledPayloadUnavailableError(value.key);
+    }
+    return blob;
+  }
+
+  const getMany = blobStore.getMany
+    ? async function (this: PayloadSpill, keys: readonly string[]) {
+        // A custom unpacker may enforce its own decoding or access policy.
+        if (this.unpack !== unpack) return new Map<string, unknown>();
+        return blobStore.getMany!(keys);
+      }
+    : undefined;
+
   return {
     thresholdBytes,
 
     transactionReads(persistence) {
-      const reader = withTransactionReads(blobStore, persistence, ["get"]);
+      // Reconstructing the codec over a scoped store would drop overrides.
+      if (this.unpack !== unpack || this.getMany !== getMany) return undefined;
+      const reader = withTransactionReads(blobStore, persistence, [
+        "get",
+        "getMany",
+      ]);
       return reader === blobStore
         ? undefined
         : createPayloadSpill({ ...options, blobStore: reader });
@@ -208,19 +237,8 @@ export function createPayloadSpill(
       return { [SPILL_REF_MARKER]: 1, key, bytes } satisfies SpillRef;
     },
 
-    async unpack(value) {
-      if (!isSpillRef(value)) return value;
-      let blob: unknown;
-      try {
-        blob = await blobStore.get(value.key);
-      } catch (error) {
-        throw new SpilledPayloadUnavailableError(value.key, error);
-      }
-      if (blob === undefined || blob === null) {
-        throw new SpilledPayloadUnavailableError(value.key);
-      }
-      return blob;
-    },
+    unpack,
+    ...(getMany && { getMany }),
 
     async deleteKey(key) {
       await blobStore.delete(key).catch(() => {});
@@ -231,11 +249,27 @@ export function createPayloadSpill(
       const keptUnder = [...(keepUnder ?? [])];
       const keys = await blobStore.list(prefix).catch(() => [] as string[]);
       for (const key of keys) {
+        if (!key.startsWith(prefix)) continue;
         if (kept.has(key) || keptUnder.some((p) => key.startsWith(p))) continue;
         await blobStore.delete(key).catch(() => {});
       }
     },
   };
+}
+
+/** Preserve per-key errors and the step reader's retry on a retired key. */
+async function prefetchSpills(spill: PayloadSpill, values: readonly unknown[]) {
+  if (!spill.getMany) return;
+  const keys = new Set<string>();
+  for (const value of values) if (isSpillRef(value)) keys.add(value.key);
+  if (keys.size < 2) return;
+  try {
+    return await spill.getMany([...keys]);
+  } catch {
+    // A batch failure cannot identify the missing key. The caller falls
+    // back to the single-key reader, which reports it precisely.
+    return undefined;
+  }
 }
 
 // ============================================================================
@@ -307,9 +341,16 @@ export function withStepResultSpill(
   ledger: StepLedger,
   spill: PayloadSpill,
 ): StepLedger & TransactionReadPort<StepLedger> {
-  async function resolve(record: StepRecord): Promise<StepRecord> {
+  async function resolve(
+    record: StepRecord,
+    blobs?: Map<string, unknown>,
+  ): Promise<StepRecord> {
     if (!isSpillRef(record.result)) return record;
-    return { ...record, result: await spill.unpack(record.result) };
+    return {
+      ...record,
+      result:
+        blobs?.get(record.result.key) ?? (await spill.unpack(record.result)),
+    };
   }
 
   /**
@@ -371,7 +412,10 @@ export function withStepResultSpill(
   const decorated: StepLedger & TransactionReadPort<StepLedger> = {
     transactionReads(persistence) {
       const reader = withTransactionReads(ledger, persistence, ["get", "list"]);
-      const readerSpill = withTransactionReads(spill, persistence, ["unpack"]);
+      const readerSpill = withTransactionReads(spill, persistence, [
+        "unpack",
+        "getMany",
+      ]);
       return reader === ledger && readerSpill === spill
         ? undefined
         : withStepResultSpill(reader, readerSpill);
@@ -427,7 +471,11 @@ export function withStepResultSpill(
 
     async list(stageRecordId) {
       const records = await ledger.list(stageRecordId);
-      return Promise.all(records.map(resolve));
+      const blobs = await prefetchSpills(
+        spill,
+        records.map((row) => row.result),
+      );
+      return Promise.all(records.map((row) => resolve(row, blobs)));
     },
 
     // Pending waits hold no result, so nothing is read from the blob store.
@@ -445,6 +493,11 @@ export function withStepResultSpill(
 
     ...(ledger.deleteForPurge && {
       deleteForPurge: ledger.deleteForPurge.bind(ledger),
+    }),
+    // Both purge paths delete all step spill prefixes separately. They do
+    // not need to download any results or list a prefix twice.
+    ...(ledger.clearForAgePurge && {
+      clearForAgePurge: ledger.clearForAgePurge.bind(ledger),
     }),
 
     // `clearExcept` is optional on the port and the kernel branches on its
@@ -477,13 +530,20 @@ export function withStepResultSpill(
         }
       : {}),
   };
-  unresolvedLists.set(decorated, { ledger, resolve });
+  unresolvedLists.set(decorated, { ledger, resolve, spill });
   return decorated;
 }
 
 const unresolvedLists = new WeakMap<
   StepLedger,
-  { ledger: StepLedger; resolve: (record: StepRecord) => Promise<StepRecord> }
+  {
+    ledger: StepLedger;
+    spill: PayloadSpill;
+    resolve: (
+      record: StepRecord,
+      blobs?: Map<string, unknown>,
+    ) => Promise<StepRecord>;
+  }
 >();
 
 /** A row `listStepRows` selected whose spilled result could not be read. */
@@ -516,9 +576,14 @@ export async function listStepRows(
   const { ledger: raw, resolve } = spilled;
   const rows: StepRecord[] = [];
   const unreadable: UnreadableStepRow[] = [];
-  for (const row of (await raw.list(stageRecordId)).filter(wanted)) {
+  const selected = (await raw.list(stageRecordId)).filter(wanted);
+  const blobs = await prefetchSpills(
+    spilled.spill,
+    selected.map((row) => row.result),
+  );
+  for (const row of selected) {
     try {
-      rows.push(await resolve(row));
+      rows.push(await resolve(row, blobs));
     } catch (error) {
       const current = await raw.get(stageRecordId, row.stepId).catch(() => row);
       try {
@@ -621,9 +686,13 @@ export function createSpillingJobTransport(
 
   async function resolvePayload(
     payload: Record<string, unknown>,
+    blobs?: Map<string, unknown>,
   ): Promise<Record<string, unknown>> {
     if (!isSpillRef(payload)) return payload;
-    return (await spill.unpack(payload)) as Record<string, unknown>;
+    return (blobs?.get(payload.key) ?? (await spill.unpack(payload))) as Record<
+      string,
+      unknown
+    >;
   }
 
   return {
@@ -634,7 +703,7 @@ export function createSpillingJobTransport(
       const readerBlobStore = withTransactionReads(
         options.blobStore,
         persistence,
-        ["get"],
+        ["get", "getMany"],
       );
       return reader === transport && readerBlobStore === options.blobStore
         ? undefined
@@ -708,8 +777,19 @@ export function createSpillingJobTransport(
         workflowRunId,
         stageIds,
       );
-      for (const stageId of stageIds) {
-        await spill.deleteUnder(jobSpillKey(workflowRunId, stageId));
+      if (!stageIds.length) return removed;
+      // One listing, even for a wide rerun. Match exact keys so deleting
+      // stage "a" cannot remove the blob for "a.json.b".
+      const candidates = new Set(
+        stageIds.map((id) => jobSpillKey(workflowRunId, id)),
+      );
+      const prefix =
+        stageIds.length === 1
+          ? jobSpillKey(workflowRunId, stageIds[0]!)
+          : jobSpillPrefix(workflowRunId);
+      const keys = await options.blobStore.list(prefix).catch(() => []);
+      for (const key of keys) {
+        if (candidates.has(key)) await spill.deleteKey?.(key);
       }
       return removed;
     },
@@ -723,10 +803,14 @@ export function createSpillingJobTransport(
     async getJobsByWorkflowRun(workflowRunId, options): Promise<JobRecord[]> {
       const jobs = await transport.getJobsByWorkflowRun(workflowRunId, options);
       if (options?.includePayload === false) return jobs;
+      const blobs = await prefetchSpills(
+        spill,
+        jobs.map((job) => job.payload),
+      );
       return Promise.all(
         jobs.map(async (job) => ({
           ...job,
-          payload: await resolvePayload(job.payload),
+          payload: await resolvePayload(job.payload, blobs),
         })),
       );
     },

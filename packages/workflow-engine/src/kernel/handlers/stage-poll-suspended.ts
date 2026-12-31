@@ -86,6 +86,7 @@ async function settleSuspendedJobRow(
 ): Promise<void> {
   const jobs = await deps.jobTransport.getJobsByWorkflowRun(
     stage.workflowRunId,
+    { includePayload: false, stageId: stage.stageId },
   );
   for (const job of jobs) {
     if (job.stageId !== stage.stageId || job.status !== "SUSPENDED") continue;
@@ -209,7 +210,7 @@ async function replayAttemptBudget(
 ): Promise<ReplayAttemptBudget> {
   const jobs = await deps.jobTransport.getJobsByWorkflowRun(
     stageRecord.workflowRunId,
-    { includePayload: false },
+    { includePayload: false, stageId: stageRecord.stageId },
   );
   // The SUSPENDED row, or the RUNNING one whose suspension the host has
   // not acknowledged yet: either carries the delivery's real budget.

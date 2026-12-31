@@ -187,6 +187,7 @@ export type {
   ExecutorDeps,
   IdempotencyRecord,
   JobQueueStats,
+  JobReadOptions,
   JobTransport,
   KernelServices,
   OutboxDeliveryMetadata,

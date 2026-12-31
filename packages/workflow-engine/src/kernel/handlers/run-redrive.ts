@@ -631,11 +631,15 @@ export async function handleRunRedrive(
         }
       }
 
-      for (const prefix of blobPrefixesToDelete) {
-        const keys = await postDeps.blobStore
-          .list(prefix)
-          .catch(() => [] as string[]);
-        if (keys.length === 0) continue;
+      for (let i = 0; i < blobPrefixesToDelete.length; i += 32) {
+        const keys = new Set<string>();
+        for (const prefix of blobPrefixesToDelete.slice(i, i + 32)) {
+          const listed = await postDeps.blobStore
+            .list(prefix)
+            .catch(() => [] as string[]);
+          for (const key of listed) if (key.startsWith(prefix)) keys.add(key);
+        }
+        if (!keys.size) continue;
         // Read after listing: a pointer committed before this read keeps
         // the listed key it names. Unreadable, nothing here is deleted.
         const current = await postDeps.persistence

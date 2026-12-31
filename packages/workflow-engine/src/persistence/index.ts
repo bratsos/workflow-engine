@@ -40,6 +40,7 @@ export type {
   JobAckOutcome,
   JobQueue,
   JobQueueFairness,
+  JobReadOptions,
   JobRecord,
   JobStatus,
   LogLevel,

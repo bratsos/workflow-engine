@@ -26,6 +26,7 @@ import type {
 import type { DatabaseType } from "./persistence";
 import {
   type EnginePrismaClient,
+  readPrismaSql,
   validateDatabaseType,
 } from "./prisma-client-type";
 import { isUniqueViolation } from "./sql-errors";
@@ -36,6 +37,8 @@ import {
   sqliteCheckFor,
 } from "./sqlite-date-guard";
 import { hasBaseReads, sqliteTransactionReads } from "./transaction-reads";
+
+import { utcTimestampParam } from "./utc-timestamps.js";
 
 const logger = createLogger("AICallLogger");
 
@@ -130,6 +133,31 @@ interface AICallRow {
   metadata: unknown;
 }
 
+// listCalls exposes these fields only. Avoid reading attribution labels or
+// additional columns a consumer may store alongside the engine's fields.
+const callColumns = {
+  id: "text",
+  createdAt: "timestamp",
+  topic: "text",
+  callType: "text",
+  modelKey: "text",
+  modelId: "text",
+  prompt: "text",
+  response: "text",
+  inputTokens: "int",
+  outputTokens: "int",
+  cost: "float",
+  estimatedCost: "float",
+  reportedCost: "float",
+  costSource: "text",
+  servedBy: "text",
+  cachedInputTokens: "int",
+  reasoningTokens: "int",
+  batchId: "text",
+  requestId: "text",
+  metadata: "json",
+} as const;
+
 function toRecord(row: AICallRow): AICallRecord {
   return {
     id: row.id,
@@ -213,6 +241,7 @@ export class PrismaAICallLogger implements AICallLogger {
       async () => {
         await sqliteCheckFor(this);
         await this.prisma.aICall.create({
+          select: { id: true },
           data: {
             topic: call.topic,
             callType: call.callType,
@@ -300,18 +329,47 @@ export class PrismaAICallLogger implements AICallLogger {
       };
     });
 
-    if (this.databaseType === "postgresql") {
+    if (
+      this.databaseType === "postgresql" ||
+      this.prisma.$databaseType === "sqlite"
+    ) {
       await this.prisma.aICall.createMany({ data, skipDuplicates: true });
       return;
     }
 
-    // SQLite does not support skipDuplicates, but a unique violation leaves
-    // the transaction usable, as in the annotation and step adapters.
-    for (const row of data) {
-      try {
-        await this.prisma.aICall.create({ data: row });
-      } catch (error) {
-        if (!isUniqueViolation(error)) throw error;
+    // Native SQLite has no skipDuplicates. Keep inserts below 999 binds
+    // and batch the common case of new, keyed results. Only keyed rows can
+    // safely be retried if the client's createMany issued multiple inserts.
+    const calls = this.prisma.aICall;
+    for (let i = 0; i < data.length; i += 32) {
+      let chunk = data.slice(i, i + 32);
+      if (
+        chunk.length > 1 &&
+        chunk.every((row) => row.requestId !== undefined)
+      ) {
+        try {
+          await calls.createMany({ data: chunk });
+          continue;
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error;
+          // Replaying an entire batch should not issue a failed insert per row.
+          const existing: { requestId: string }[] = await calls.findMany({
+            where: {
+              batchId,
+              requestId: { in: chunk.map((row) => row.requestId) },
+            },
+            select: { requestId: true },
+          });
+          const seen = new Set(existing.map((row) => row.requestId));
+          chunk = chunk.filter((row) => !seen.has(row.requestId!));
+        }
+      }
+      for (const row of chunk) {
+        try {
+          await calls.create({ data: row, select: { id: true } });
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error;
+        }
       }
     }
   }
@@ -320,73 +378,77 @@ export class PrismaAICallLogger implements AICallLogger {
    * Get aggregated stats for a topic prefix
    */
   async getStats(topicPrefix: string): Promise<AIHelperStats> {
-    const literal = literalPrefixQuery<{
-      modelKey: string;
-      inputTokens: number;
-      outputTokens: number;
-      cost: number;
-    }>(this.prisma, "ai_calls", "topic", topicPrefix, {
-      databaseType: this.databaseType,
-      columns: {
-        modelKey: "text",
-        inputTokens: "int",
-        outputTokens: "int",
-        cost: "float",
+    type Totals = AIHelperStats["perModel"][string];
+    const literal = literalPrefixQuery<Totals & { modelKey: string }>(
+      this.prisma,
+      "ai_calls",
+      "topic",
+      topicPrefix,
+      {
+        databaseType: this.databaseType,
+        columns: {
+          modelKey: "text",
+          calls: "bigint",
+          inputTokens: "bigint",
+          outputTokens: "bigint",
+          cost: "float",
+        },
+        select: `"modelKey", COUNT(*) AS "calls", SUM("inputTokens") AS "inputTokens",
+          SUM("outputTokens") AS "outputTokens", SUM("cost") AS "cost"`,
+        suffix: ' GROUP BY "modelKey"',
       },
-      select: '"modelKey", "inputTokens", "outputTokens", "cost"',
-    });
-    const calls = literal
-      ? await literal
-      : (
-          await this.prisma.aICall.findMany({
-            where: {
-              topic: { startsWith: prefixCandidates(topicPrefix) },
-            },
-            select: {
-              modelKey: true,
-              inputTokens: true,
-              outputTokens: true,
-              cost: true,
-              topic: true,
-            },
-          })
-        ).filter((call: { topic: string }) =>
-          call.topic.startsWith(topicPrefix),
-        );
-
-    const perModel: AIHelperStats["perModel"] = {};
-
-    for (const call of calls) {
-      if (!perModel[call.modelKey]) {
-        perModel[call.modelKey] = {
+    );
+    const models = new Map<string, Totals>();
+    if (literal) {
+      for (const row of await literal) {
+        models.set(row.modelKey, {
+          calls: Number(row.calls),
+          inputTokens: Number(row.inputTokens),
+          outputTokens: Number(row.outputTokens),
+          cost: Number(row.cost),
+        });
+      }
+    } else {
+      // Structural clients without raw SQL still need literal prefix semantics.
+      const rows = await this.prisma.aICall.findMany({
+        where: { topic: { startsWith: prefixCandidates(topicPrefix) } },
+        select: {
+          modelKey: true,
+          inputTokens: true,
+          outputTokens: true,
+          cost: true,
+          topic: true,
+        },
+      });
+      for (const row of rows) {
+        if (!row.topic.startsWith(topicPrefix)) continue;
+        const totals = models.get(row.modelKey) ?? {
           calls: 0,
           inputTokens: 0,
           outputTokens: 0,
           cost: 0,
         };
+        totals.calls++;
+        totals.inputTokens += row.inputTokens;
+        totals.outputTokens += row.outputTokens;
+        totals.cost += row.cost;
+        models.set(row.modelKey, totals);
       }
-      perModel[call.modelKey].calls++;
-      perModel[call.modelKey].inputTokens += call.inputTokens;
-      perModel[call.modelKey].outputTokens += call.outputTokens;
-      perModel[call.modelKey].cost += call.cost;
     }
-
-    return {
-      totalCalls: calls.length,
-      totalInputTokens: calls.reduce(
-        (sum: number, c: { inputTokens: number }) => sum + c.inputTokens,
-        0,
-      ),
-      totalOutputTokens: calls.reduce(
-        (sum: number, c: { outputTokens: number }) => sum + c.outputTokens,
-        0,
-      ),
-      totalCost: calls.reduce(
-        (sum: number, c: { cost: number }) => sum + c.cost,
-        0,
-      ),
-      perModel,
+    const stats = {
+      totalCalls: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCost: 0,
+      perModel: Object.fromEntries(models),
     };
+    for (const model of models.values()) {
+      stats.totalCalls += model.calls;
+      stats.totalInputTokens += model.inputTokens;
+      stats.totalOutputTokens += model.outputTokens;
+      stats.totalCost += model.cost;
+    }
+    return stats;
   }
 
   /**
@@ -407,6 +469,45 @@ export class PrismaAICallLogger implements AICallLogger {
     totalCost: number;
     groups?: { label: string | null; cost: number }[];
   }> {
+    if (this.prisma.$queryRaw || this.prisma.$queryRawUnsafe) {
+      const pg = this.databaseType === "postgresql";
+      const args: unknown[] = [
+        tenantId,
+        pg ? from.toISOString() : from,
+        pg ? to.toISOString() : to,
+      ];
+      // Bind the literal label name, even if it contains dots, quotes or
+      // brackets. SQLite's JSON path syntax cannot address every such key.
+      const label = pg
+        ? `CASE WHEN jsonb_typeof("labels" -> $4::text) = 'string'
+            THEN "labels" ->> $4::text END`
+        : `CASE WHEN json_type("labels") = 'object'
+            THEN (SELECT j.value FROM json_each("labels") AS j
+              WHERE j.key = $4 AND j.type = 'text' LIMIT 1) END`;
+      if (groupBy !== undefined) args.push(groupBy);
+      const rows = await readPrismaSql<{ label: string | null; cost: number }>(
+        this.prisma,
+        this.databaseType,
+        { label: "text", cost: "float" },
+        `SELECT ${groupBy === undefined ? "NULL" : label} AS "label", COALESCE(SUM("cost"), 0.0) AS "cost"
+          FROM "ai_calls" WHERE "tenantId" = $1 AND "createdAt" >= ${pg ? utcTimestampParam(2) : "$2"}
+          AND "createdAt" < ${pg ? utcTimestampParam(3) : "$3"}${groupBy === undefined ? "" : " GROUP BY 1"}`,
+        args,
+      );
+      const totalCost = rows.reduce(
+        (total, row) => total + Number(row.cost),
+        0,
+      );
+      return groupBy === undefined
+        ? { totalCost }
+        : {
+            totalCost,
+            groups: rows.map(({ label, cost }) => ({
+              label,
+              cost: Number(cost),
+            })),
+          };
+    }
     const where = { tenantId, createdAt: { gte: from, lt: to } };
     const rows: { cost: number; labels?: unknown }[] =
       await this.prisma.aICall.findMany({
@@ -450,7 +551,25 @@ export class PrismaAICallLogger implements AICallLogger {
    * Check if batch results are already recorded
    */
   async isRecorded(batchId: string): Promise<boolean> {
-    const count = await this.prisma.aICall.count({
+    if (this.prisma.$queryRaw || this.prisma.$queryRawUnsafe) {
+      // A metadata OR can turn an indexed hit into a scan of all call JSON.
+      // Seek the dedicated column first. Only inspect legacy data on a miss.
+      const legacy =
+        this.databaseType === "postgresql"
+          ? `jsonb_typeof("metadata" -> 'batchId') = 'string' AND "metadata" ->> 'batchId' = $1`
+          : `json_type("metadata", '$.batchId') = 'text' AND json_extract("metadata", '$.batchId') = $1`;
+      const rows = await readPrismaSql<{ found: number }>(
+        this.prisma,
+        this.databaseType,
+        { found: "int" },
+        `SELECT CASE WHEN EXISTS (SELECT 1 FROM "ai_calls" WHERE "batchId" = $1)
+          THEN 1 WHEN EXISTS (SELECT 1 FROM "ai_calls" WHERE ${legacy}) THEN 1 ELSE 0 END AS "found"`,
+        [batchId],
+      );
+      return Number(rows[0]!.found) === 1;
+    }
+    const row = await this.prisma.aICall.findFirst({
+      select: { id: true },
       where: {
         OR: [
           { batchId },
@@ -463,7 +582,7 @@ export class PrismaAICallLogger implements AICallLogger {
         ],
       },
     });
-    return count > 0;
+    return row !== null;
   }
 
   /**
@@ -481,39 +600,15 @@ export class PrismaAICallLogger implements AICallLogger {
       {
         databaseType: this.databaseType,
         suffix: ' ORDER BY "createdAt" ASC, "id" ASC',
-        ...(nativeSqlite
-          ? {
-              select: [
-                "id",
-                "createdAt",
-                "topic",
-                "callType",
-                "modelKey",
-                "modelId",
-                "prompt",
-                "response",
-                "inputTokens",
-                "outputTokens",
-                "cost",
-                "estimatedCost",
-                "reportedCost",
-                "costSource",
-                "servedBy",
-                "cachedInputTokens",
-                "reasoningTokens",
-                "batchId",
-                "requestId",
-                "metadata",
-              ]
-                .map((column) =>
-                  column === "metadata"
-                    ? 'CAST("metadata" AS TEXT) AS "metadata"'
-                    : `"${column}"`,
-                )
-                .join(", "),
-              jsonColumns: ["metadata"],
-            }
-          : {}),
+        columns: callColumns,
+        select: Object.keys(callColumns)
+          .map((column) =>
+            nativeSqlite && column === "metadata"
+              ? 'CAST("metadata" AS TEXT) AS "metadata"'
+              : `"${column}"`,
+          )
+          .join(", "),
+        ...(nativeSqlite ? { jsonColumns: ["metadata"] } : {}),
       },
     );
     const rows = literal
@@ -521,6 +616,9 @@ export class PrismaAICallLogger implements AICallLogger {
       : (
           (await this.prisma.aICall.findMany({
             where: { topic: { startsWith: prefixCandidates(topicPrefix) } },
+            select: Object.fromEntries(
+              Object.keys(callColumns).map((column) => [column, true]),
+            ),
             orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           })) as AICallRow[]
         ).filter((row) => row.topic.startsWith(topicPrefix));
@@ -537,17 +635,24 @@ export class PrismaAICallLogger implements AICallLogger {
       ? `"ai_calls"`
       : `"ai_calls" INDEXED BY "ai_calls_legacy_topic_idx"`;
     let removed = 0;
-    for (const id of new Set(runIds)) {
+    const ids = [...new Set(runIds)];
+    for (let offset = 0; offset < ids.length; offset += 32) {
+      const chunk = ids.slice(offset, offset + 32);
       const run = (sql: string, args: unknown[]) =>
         writeRetentionSql(this.prisma, this.databaseType, sql, args);
       removed += await run(
-        `DELETE FROM "ai_calls" WHERE "workflowRunId" = $1`,
-        [id],
+        `DELETE FROM "ai_calls" WHERE "workflowRunId" IN (${chunk.map((_, i) => `$${i + 1}`).join(", ")})`,
+        chunk,
+      );
+      // Repeat the partial-index predicate inside each range. Factoring it
+      // out turns SQLite's range searches into a scan of the legacy index.
+      const ranges = chunk.map(
+        (_, i) =>
+          `("workflowRunId" IS NULL AND ${topic} >= $${2 * i + 1} AND ${topic} < $${2 * i + 2})`,
       );
       removed += await run(
-        `DELETE FROM ${legacy}
-          WHERE "workflowRunId" IS NULL AND ${topic} >= $1 AND ${topic} < $2`,
-        prefixRange(`workflow.${id}.`),
+        `DELETE FROM ${legacy} WHERE ${ranges.join(" OR ")}`,
+        chunk.flatMap((id) => prefixRange(`workflow.${id}.`)),
       );
     }
     return removed;

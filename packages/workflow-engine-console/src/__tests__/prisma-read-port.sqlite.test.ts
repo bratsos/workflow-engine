@@ -632,6 +632,38 @@ describe(`I want the console read port to work against real SQLite on Prisma ${m
     }
   });
 
+  it("skips run payload columns on catch-up requests without changing normal detail reads", async () => {
+    const calls: RecordedStatement[] = [];
+    const reader = createPrismaConsoleReadPort(recordingClient(prisma, calls), {
+      databaseType: "sqlite",
+    });
+    const response = await createWorkflowConsole({
+      reader,
+      authorize: () => true,
+    })(
+      new Request(
+        "https://console.example/console/api/runs/run-day-1?stageEventsOnly=1&omitRunPayloads=1",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      run: {
+        id: "run-day-1",
+        input: null,
+        output: null,
+        config: null,
+        metadata: null,
+      },
+      stageEvents: { lastSequence: 2 },
+    });
+    const sql = calls.find((c) => c.sql.includes('FROM "workflow_runs"'))!.sql;
+    expect(sql).not.toMatch(/\b(input|output|config|metadata)\b/i);
+    const ordinary = await reader.getRunDetail("run-day-1", {
+      stageEventsOnly: true,
+    });
+    expect(ordinary?.run.input).toBeTruthy();
+  });
+
   it("reads the attempt history's events of a run past a sequence, with only their stage and error, and reports a purged or broken range as incomplete", async () => {
     const port = reader();
     const retried = (await port.getRunDetail("run-retried"))!;
@@ -1898,7 +1930,7 @@ SELECT run || '-l' || n, ${later("createdAt", "n")}, run, level, message FROM ($
           seen.push(`${state}: run detail ${Math.round(took)} ms`);
           // A plan that reads the stages table once per step takes seconds.
           expect(took, state).toBeLessThan(2_000);
-          // The page of 200 ends inside a group of three: the group is read too.
+          // The page ends inside a group of three equal timestamps.
           expect(detail?.annotations).toHaveLength(200);
           expect(detail?.truncated.annotations).toBe(true);
           const raw = new DatabaseSync(file);
@@ -1926,46 +1958,32 @@ SELECT run || '-l' || n, ${later("createdAt", "n")}, run, level, message FROM ($
           } finally {
             raw.close();
           }
-          // Annotations: the page's times, then its newer rows, walking the
-          // run's ("workflowRunId", "createdAt") index (named, so no
-          // statistics plan another), then the first ids of the group the
-          // page ends in, read by the same index and sorted.
-          expect(plans.workflow_annotations, state).toHaveLength(3);
-          for (const plan of plans.workflow_annotations!) {
-            expect(plan, state).toMatch(
-              // Prisma 8 adds a hash to an index's name on SQLite.
-              /SEARCH workflow_annotations USING (COVERING )?INDEX workflow_annotations_workflowRunId_createdAt_idx(_[0-9a-f]{8})? \(workflowRunId=\?/,
-            );
-            expect(plan, state).not.toMatch(/SCAN workflow_annotations/);
-          }
-          for (const plan of plans.workflow_annotations!.slice(0, 2))
-            expect(plan, state).not.toMatch(/TEMP B-TREE/);
-          expect(plans.workflow_annotations![2], state).toMatch(
-            /\(workflowRunId=\? AND createdAt=\?\)/,
+          // One index walk serves each entire page, including ties on
+          // createdAt. Prisma 8 adds a hash to SQLite index names.
+          expect(plans.workflow_annotations, state).toHaveLength(1);
+          expect(plans.workflow_annotations![0], state).toMatch(
+            /^SEARCH workflow_annotations USING INDEX workflow_annotations_workflowRunId_createdAt_id_idx(_[0-9a-f]{8})? \(workflowRunId=\?\)$/,
           );
           expect(plans.workflow_stages!.join(" | "), state).toMatch(
             /SEARCH workflow_stages USING INDEX (workflow_stages_workflowRunId_\w+|sqlite_autoindex_workflow_stages_\d) \(workflowRunId=\?/,
           );
-          // Logs and steps: no index serves their order, so a page sorts
-          // every log or step of the run, found by the run's index (or, for
-          // steps, the index on the run's stage ids), named so that
-          // statistics taken when the table held few rows do not plan a scan
-          // of the whole table: the cost the docs state.
           expect(plans.workflow_logs!.join(" | "), state).toMatch(
-            /^SEARCH workflow_logs USING INDEX workflow_logs_workflowRunId_idx(_[0-9a-f]{8})? \(workflowRunId=\?\)/,
+            /^SEARCH workflow_logs USING INDEX workflow_logs_workflowRunId_createdAt_id_idx(_[0-9a-f]{8})? \(workflowRunId=\?\)$/,
           );
           // Steps: the stage list (`json_each`, `st`) outside, each stage's
           // steps found through the stage id index inside.
           expect(plans.workflow_steps!.join(" | "), state).toMatch(
-            /^SCAN st VIRTUAL TABLE INDEX \d+:.* \| SEARCH s USING INDEX workflow_steps_stageRecordId_idx(_[0-9a-f]{8})? \(stageRecordId=\?\)/,
+            /^SCAN st VIRTUAL TABLE INDEX \d+:.* \| SEARCH s USING INDEX workflow_steps_stageRecordId_seq_idx(_[0-9a-f]{8})? \(stageRecordId=\? AND seq<\?\)/,
           );
-          // No scan of a table: only the group's subquery (`g`) and the
-          // steps' stage list (`st`, not a table) are scanned.
+          expect(plans.workflow_steps!.join(" | "), state).toMatch(
+            /SEARCH e USING COVERING INDEX workflow_steps_stageRecordId_seq_idx(_[0-9a-f]{8})? \(stageRecordId=\?\)/,
+          );
+          // Only the stage list (a virtual table) is scanned.
           for (const table of tables)
             expect(
               plans[table]!.join(" | "),
               `${state} (run detail ${Math.round(took)} ms): ${plans[table]!.join(" | ")}`,
-            ).not.toMatch(/SCAN (?!g( |$)|st VIRTUAL TABLE )/);
+            ).not.toMatch(/SCAN (?!st VIRTUAL TABLE )/);
         }
         console.log([...new Set(seen)].join("\n"));
       } finally {
@@ -2019,7 +2037,7 @@ SELECT run || '-l' || n, ${later("createdAt", "n")}, run, level, message FROM ($
     ]);
   });
 
-  it("fetches no more than a page of annotations, whatever the size of the group of rows that share the time it ends at", {
+  it("fetches no more than a page plus one annotation, whatever the size of the group of rows that share the time it ends at", {
     timeout: 60_000,
   }, async () => {
     await prisma.workflowRun.createMany({
@@ -2053,12 +2071,12 @@ SELECT run || '-l' || n, ${later("createdAt", "n")}, run, level, message FROM ($
       recordingClient(prisma, calls),
       { databaseType: "sqlite", now: () => at(100) },
     ).getRunDetail("run-tie-group");
-    // The times of 201 rows, then 100 newer rows and the group's first 100.
+    // One page plus a single lookahead row even for a 5,000-row tie.
     expect(
       calls
         .filter((c) => c.sql.includes('FROM "workflow_annotations"'))
         .map((c) => (c.rows as unknown[]).length),
-    ).toEqual([201, 100, 100]);
+    ).toEqual([201]);
     const expected = [...rows]
       .sort(
         (a, b) =>
@@ -2428,7 +2446,7 @@ SELECT run || '-l' || n, ${later("createdAt", "n")}, run, level, message FROM ($
               `SELECT l.name AS name FROM pragma_index_list('${table}') l
 WHERE (SELECT group_concat(name) FROM pragma_index_info(l.name)) = '${column}' AND l."unique" = 0`,
             )
-            .get().name as string;
+            .get()?.name as string | undefined;
         } finally {
           raw.close();
         }
@@ -2516,9 +2534,18 @@ WHERE (SELECT group_concat(name) FROM pragma_index_info(l.name)) = '${column}' A
         // Indexes that cannot serve, and would be picked first for their
         // single column: a partial one, and one in another collation. None
         // is named, and the read does not fail on one first.
-        sql(`DROP INDEX "${engineIndex("workflow_steps", "stageRecordId")}";
-DROP INDEX "${engineIndex("workflow_logs", "workflowRunId")}";
-CREATE INDEX a_partial ON workflow_steps (stageRecordId) WHERE status = 'never';
+        // Prisma 8 also synthesizes a single-column index for each FK.
+        // Remove those if present to exercise the index-less fallback.
+        for (const [table, columns] of [
+          ["workflow_steps", "stageRecordId,seq"],
+          ["workflow_logs", "workflowRunId,createdAt,id"],
+          ["workflow_steps", "stageRecordId"],
+          ["workflow_logs", "workflowRunId"],
+        ] as const) {
+          const index = engineIndex(table, columns);
+          if (index) sql(`DROP INDEX "${index}"`);
+        }
+        sql(`CREATE INDEX a_partial ON workflow_steps (stageRecordId) WHERE status = 'never';
 CREATE INDEX a_nocase ON workflow_logs (workflowRunId COLLATE NOCASE);`);
         const first = port();
         expect(await read(first.reader)).toEqual(expected);
@@ -2587,8 +2614,13 @@ CREATE INDEX back_logs ON workflow_logs (workflowRunId);`);
   });
 
   it("reports queue health, suspended stages, dead letters, and workers", async () => {
-    const port = reader();
+    const calls: RecordedStatement[] = [];
+    const port = createPrismaConsoleReadPort(recordingClient(prisma, calls), {
+      databaseType: "sqlite",
+      now: () => at(100),
+    });
     const health = await port.getQueueHealth();
+    expect(calls).toHaveLength(1);
     expect(health.countsByStatus).toMatchObject({
       PENDING: 2,
       RUNNING: 2,

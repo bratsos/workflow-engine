@@ -231,6 +231,7 @@ export type {
   JobAckOutcome,
   JobQueue,
   JobQueueFairness,
+  JobReadOptions,
   JobRecord,
   LogLevel,
   PersistenceCore,

@@ -7,6 +7,8 @@ import {
 import type { NodeHost } from "./host.js";
 
 export interface RunAndWaitPersistence {
+  /** Optional narrow polling read. Full results are fetched at completion. */
+  getRunStatus?(id: string): Promise<string | null>;
   getRun(id: string): Promise<{
     id: string;
     status: string;
@@ -122,9 +124,19 @@ async function pollUntilDone(opts: {
       throw new Error("runAndWait aborted");
     }
 
-    const run = await persistence.getRun(runId);
-    if (!run) {
-      throw new Error(`Run ${runId} not found`);
+    // An active poll needs neither large run documents nor the stage
+    // history unless the caller asked for progress. Recheck the terminal
+    // status on the full read because a redrive can race with the poll.
+    const status = await persistence.getRunStatus?.(runId);
+    if (status === null) throw new Error(`Run ${runId} not found`);
+    const run =
+      status !== undefined && !isTerminalStatus(status)
+        ? undefined
+        : await persistence.getRun(runId);
+    if (run === null) throw new Error(`Run ${runId} not found`);
+    if (!onStageChange && (!run || !isTerminalStatus(run.status))) {
+      await sleep(pollIntervalMs, signal);
+      continue;
     }
 
     const stages = await persistence.getStagesByRun(runId, { orderBy: "asc" });
@@ -135,13 +147,15 @@ async function pollUntilDone(opts: {
       duration: s.duration,
     }));
 
-    const stageSnapshot = JSON.stringify(stageStatuses);
-    if (onStageChange && stageSnapshot !== previousStageSnapshot) {
-      previousStageSnapshot = stageSnapshot;
-      onStageChange(stageStatuses);
+    if (onStageChange) {
+      const stageSnapshot = JSON.stringify(stageStatuses);
+      if (stageSnapshot !== previousStageSnapshot) {
+        previousStageSnapshot = stageSnapshot;
+        onStageChange(stageStatuses);
+      }
     }
 
-    if (isTerminalStatus(run.status)) {
+    if (run && isTerminalStatus(run.status)) {
       return {
         runId,
         status: run.status,

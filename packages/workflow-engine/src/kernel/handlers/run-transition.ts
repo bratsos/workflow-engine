@@ -10,10 +10,10 @@ import type { RunTransitionCommand, RunTransitionResult } from "../commands";
 import type { KernelEvent } from "../events";
 import { servesRun } from "../helpers/definition-pinning.js";
 import {
-  loadWorkflowContext,
   prepareExecutionGroup,
   resolveExecutionGroupOutput,
 } from "../helpers/index.js";
+import { loadStageOutputs } from "../helpers/load-workflow-context.js";
 import { rollUpRunTotals } from "../helpers/run-totals.js";
 import type { HandlerResult, KernelDeps } from "../kernel";
 import type { WorkflowRunRecord } from "../ports";
@@ -184,7 +184,10 @@ async function attemptRunTransition(
   const failedStages = stages.filter((s) => s.status === "FAILED");
   let failedStage: (typeof failedStages)[number] | undefined;
   if (failedStages.length > 0) {
-    const jobs = await deps.jobTransport.getJobsByWorkflowRun(run.id);
+    const jobs = await deps.jobTransport.getJobsByWorkflowRun(run.id, {
+      includePayload: false,
+      statuses: ["PENDING", "RUNNING"],
+    });
     failedStage = failedStages.find(
       (stage) =>
         !jobs.some(
@@ -258,9 +261,17 @@ async function attemptRunTransition(
   const duration = deps.clock.now().getTime() - run.createdAt.getTime();
 
   // Resolve the final execution group's output for persistence
-  const workflowContext = await loadWorkflowContext(
+  // The resolver only consumes this group. Reuse the version-fenced snapshot
+  // and avoid a second stage read and downloading all previous groups' blobs.
+  const finalIds = new Set(
+    workflow.getStagesInExecutionGroup(maxGroup).map((stage) => stage.id),
+  );
+  const workflowContext = await loadStageOutputs(
     command.workflowRunId,
     deps,
+    stages.filter(
+      (stage) => stage.status === "COMPLETED" && finalIds.has(stage.stageId),
+    ),
   );
   const output = resolveExecutionGroupOutput(
     workflow,

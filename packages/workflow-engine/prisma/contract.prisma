@@ -1,5 +1,6 @@
 // use prisma-8
-// Reference Prisma 8 contract for the engine's tables.
+// PostgreSQL reference for the pinned Prisma 8 release candidate.
+// For Prisma 8.0.1 use the output of render-contract.mjs postgres.
 //
 // Shipped in the package ("prisma/" is in the "files" field) so a Prisma 8
 // consumer can copy the models into their own contract or diff theirs against
@@ -20,7 +21,7 @@
 // - `updatedAt` has no database default: the client fills it, as it did on 6
 //   and 7. `createdAt` keeps its `now()` default for the raw inserts.
 //
-// A contract cannot give an index column a sort direction, so the six indexes
+// This pinned RC format cannot specify sort directions. The six indexes
 // that need one (marked below) are declared ascending here, and
 // mixed-order-indexes.sql gives them their direction. `db verify` and
 // `migration plan` read an index by its columns, so they accept both.
@@ -79,7 +80,7 @@ model WorkflowRun {
   @@index([workflowId, createdAt, id], map: "workflow_runs_workflowId_createdAt_id_idx")
   @@index([tenantId, createdAt, id], map: "workflow_runs_tenantId_createdAt_id_idx")
   // The claim: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED. priority DESC (mixed-order-indexes.sql).
+  // LIMIT n FOR UPDATE SKIP LOCKED. priority DESC (mixed-order-indexes.sql).
   @@index([status, priority, createdAt], map: "workflow_runs_status_priority_createdAt_idx")
   // Definition versioning. See schema.prisma.
   @@index([definitionVersion], map: "workflow_runs_definitionVersion_idx")
@@ -140,7 +141,7 @@ model WorkflowStage {
   steps       WorkflowStep[]
 
   @@index([workflowRunId, stageId], map: "workflow_stages_workflowRunId_stageId_key", unique: true)
-  @@index([status], map: "workflow_stages_status_idx")
+  @@index([status, nextPollAt], map: "workflow_stages_status_nextPollAt_idx")
   @@index([nextPollAt], map: "workflow_stages_nextPollAt_idx")
   @@map("workflow_stages")
 }
@@ -167,7 +168,7 @@ model WorkflowStep {
   updatedAt     TimestampString(3) @onCreate(now()) @onUpdate(now())
 
   @@index([stageRecordId, stepId], map: "workflow_steps_stageRecordId_stepId_key", unique: true)
-  @@index([stageRecordId], map: "workflow_steps_stageRecordId_idx")
+  @@index([stageRecordId, seq], map: "workflow_steps_stageRecordId_seq_idx")
   @@map("workflow_steps")
 }
 
@@ -182,7 +183,7 @@ model WorkflowLog {
   message         String
   metadata        Jsonb?
 
-  @@index([workflowRunId], map: "workflow_logs_workflowRunId_idx")
+  @@index([workflowRunId, createdAt, id], map: "workflow_logs_workflowRunId_createdAt_id_idx")
   @@index([workflowStageId], map: "workflow_logs_workflowStageId_idx")
   @@map("workflow_logs")
 }
@@ -269,7 +270,7 @@ model WorkflowAnnotation {
 
   @@index([workflowRunId, key, idempotencyKey], map: "workflow_annotations_workflowRunId_key_idempotencyKey_key", unique: true)
   @@index([workflowRunId, key], map: "workflow_annotations_workflowRunId_key_idx")
-  @@index([workflowRunId, createdAt], map: "workflow_annotations_workflowRunId_createdAt_idx")
+  @@index([workflowRunId, createdAt, id], map: "workflow_annotations_workflowRunId_createdAt_id_idx")
   @@index([workflowRunId, scope], map: "workflow_annotations_workflowRunId_scope_idx")
   @@index([workflowRunId, actorId], map: "workflow_annotations_workflowRunId_actorId_idx")
   @@index([workflowStageRecordId], map: "workflow_annotations_workflowStageRecordId_idx")

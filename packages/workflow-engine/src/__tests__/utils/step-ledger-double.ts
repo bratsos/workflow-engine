@@ -32,6 +32,7 @@ export const STEP_LEDGER_METHODS = [
   "listPendingWaits",
   "clear",
   "clearExcept",
+  "clearForAgePurge",
   "deleteForPurge",
 ] as const satisfies readonly (keyof StepLedger)[];
 

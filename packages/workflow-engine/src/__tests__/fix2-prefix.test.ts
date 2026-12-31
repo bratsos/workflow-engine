@@ -134,6 +134,69 @@ describe.skipIf(!realDatabase)(
         })),
       );
     });
+    it("aggregates repeated AI batches with literal labels, wide sums and opaque model keys", async () => {
+      const groupBy = 'a."b[2]';
+      const calls = Array.from({ length: 65 }, (_, i) => ({
+        topic: "stats/%_",
+        callType: "text",
+        modelKey: i % 2 ? "__proto__" : "constructor",
+        modelId: "model",
+        prompt: "",
+        response: "",
+        tenantId: "scope",
+        labels: i % 2 ? { [groupBy]: "quoted" } : undefined,
+        inputTokens: 100_000_000,
+        outputTokens: 2,
+        cost: 0.25,
+        requestId: `item-${i}`,
+      }));
+      await db.aiLogger.logBatchResults("stats", calls);
+      await db.aiLogger.logBatchResults("stats", [...calls, calls[0]!]);
+      expect(await db.aiLogger.isRecorded("stats")).toBe(true);
+      expect(await db.aiLogger.isRecorded("unknown")).toBe(false);
+      const stats = await db.aiLogger.getStats("stats/%_");
+      expect(stats).toMatchObject({
+        totalCalls: 65,
+        totalInputTokens: 6_500_000_000,
+        totalOutputTokens: 130,
+        totalCost: 16.25,
+      });
+      expect(stats.perModel["__proto__"]).toMatchObject({
+        calls: 32,
+        inputTokens: 3_200_000_000,
+      });
+      expect(stats.perModel["constructor"]).toMatchObject({ calls: 33 });
+      const period = {
+        tenantId: "scope",
+        from: new Date(0),
+        to: new Date(Date.now() + 60_000),
+      };
+      expect(await db.aiLogger.costByTenant({ ...period, groupBy })).toEqual({
+        totalCost: 16.25,
+        groups: expect.arrayContaining([
+          { label: "quoted", cost: 8 },
+          { label: null, cost: 8.25 },
+        ]),
+      });
+      expect(
+        await db.aiLogger.costByTenant({ ...period, groupBy: "absent" }),
+      ).toEqual({
+        totalCost: 16.25,
+        groups: [{ label: null, cost: 16.25 }],
+      });
+    });
+
+    it("reads exact blob keys in bulk and deletes only requested keys", async () => {
+      await db.blobStore.put("scope/%_", { payload: "kept" });
+      await db.blobStore.put("scope/other", { payload: "gone" });
+      const keys = ["scope/other", "scope/other", "scope/MISSING"];
+      expect(await db.blobStore.getMany!(keys)).toEqual(
+        new Map([["scope/other", { payload: "gone" }]]),
+      );
+      expect(await db.blobStore.deleteManyForPurge!(keys)).toBe(1);
+      expect(await db.blobStore.get("scope/%_")).toEqual({ payload: "kept" });
+    });
+
     it("applies annotation filters and limits after matching a literal prefix", async () => {
       const { id: workflowRunId } = await db.seed();
       const prefix = "scope/%_\\'quote/";

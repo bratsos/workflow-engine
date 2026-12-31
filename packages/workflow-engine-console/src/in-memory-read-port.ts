@@ -215,6 +215,37 @@ export class InMemoryConsoleReadPort implements ConsoleReadPort {
     const rawRun = this.fixtures.runs.find((r) => r.id === runId);
     if (!rawRun) return null;
 
+    const run = {
+      ...toRunSummary(rawRun),
+      input: options?.omitRunPayloads ? null : (rawRun.input ?? null),
+      output: options?.omitRunPayloads ? null : (rawRun.output ?? null),
+      config: options?.omitRunPayloads ? null : (rawRun.config ?? null),
+      metadata: options?.omitRunPayloads ? null : (rawRun.metadata ?? null),
+    };
+
+    if (options?.stageEventsOnly) {
+      return {
+        run,
+        stages: [],
+        steps: [],
+        annotations: [],
+        logs: [],
+        events: [],
+        stageEvents: this.stageEventLog(
+          runId,
+          this.fixtures.events
+            .filter((evt) => evt.workflowRunId === runId)
+            .map((evt) => evt.sequence),
+          Math.max(0, Math.floor(options.stageEventsAfter ?? 0)),
+        ),
+        truncated: {
+          steps: false,
+          annotations: false,
+          logs: false,
+          events: false,
+        },
+      };
+    }
     const stages = this.fixtures.stages
       .filter((stage) => stage.workflowRunId === runId)
       .slice()
@@ -287,31 +318,6 @@ export class InMemoryConsoleReadPort implements ConsoleReadPort {
       events: matchingEvents.length > eventLimit,
     };
 
-    const run = {
-      ...toRunSummary(rawRun),
-      input: rawRun.input ?? null,
-      output: rawRun.output ?? null,
-      config: rawRun.config ?? null,
-      metadata: rawRun.metadata ?? null,
-    };
-
-    if (options?.stageEventsOnly) {
-      return {
-        run,
-        stages: [],
-        steps: [],
-        annotations: [],
-        logs: [],
-        events: [],
-        stageEvents,
-        truncated: {
-          steps: false,
-          annotations: false,
-          logs: false,
-          events: false,
-        },
-      };
-    }
     return {
       run,
       stages,

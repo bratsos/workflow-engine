@@ -1411,8 +1411,8 @@ function pick(m: Model, select?: Args, include?: Args) {
     pick(m.relations[name]!.target, (on as Args).select);
     relations.push([name, on as Args]);
   };
-  const all = Object.fromEntries(Object.keys(m.cols).map((n) => [n, true]));
-  for (const [name, on] of Object.entries(select ?? all)) {
+  if (!select) cols.push(...Object.keys(m.cols));
+  for (const [name, on] of Object.entries(select ?? {})) {
     if (on === undefined || on === false) continue;
     if (m.relations[name]) relate(name, on);
     else if (on !== true) fail(`select "${name}" must be true or false`);
@@ -1451,8 +1451,9 @@ async function read(x: Executor, m: Model, args: Args, one = false) {
   }
   const rows = await rowsOf(x, q, specOf(m, need));
   for (const [name, on] of relations) await attach(x, m, rows, name, on);
-  for (const row of rows) {
-    for (const n of need) if (!cols.includes(n)) delete row[n];
+  if (need.length > cols.length) {
+    const hidden = need.slice(cols.length);
+    for (const row of rows) for (const n of hidden) delete row[n];
   }
   return rows;
 }
@@ -1469,13 +1470,18 @@ async function attach(
   const local = relation.on.localFields[0]!;
   const target = relation.on.targetFields[0]!;
   const keys = rows.map((r) => r[local]).filter((key) => key !== null);
-  const children = await read(x, relation.target, {
-    where: { [target]: { in: [...new Set(keys)] } },
-    select: { ...on.select, [target]: true },
-  });
+  // The relation shape is validated by pick(), even if there are no keys.
+  const children = keys.length
+    ? await read(x, relation.target, {
+        where: { [target]: { in: [...new Set(keys)] } },
+        select: { ...on.select, [target]: true },
+      })
+    : [];
   const byKey = new Map<unknown, Row[]>();
   for (const child of children) {
-    byKey.set(child[target], [...(byKey.get(child[target]) ?? []), child]);
+    const siblings = byKey.get(child[target]);
+    if (siblings) siblings.push(child);
+    else byKey.set(child[target], [child]);
   }
   for (const row of rows) {
     const mine = byKey.get(row[local]) ?? [];
@@ -2270,6 +2276,37 @@ function delegate(x: Executor, m: Model, schedule?: Schedule) {
     const columns = returning(filter(q, w), m, select);
     return (e: Executor) => rowsOf(e, q, columns);
   };
+  const createMany = (withRows: boolean) => async (e: Executor, a: Args) => {
+    if (!Array.isArray(a.data)) fail("createMany takes an array of rows");
+    const statements = insert(m, a.data);
+    const columns = statements.map((q) => {
+      if (a.skipDuplicates) q.t(" ON CONFLICT DO NOTHING");
+      return withRows ? returning(q, m, a.select) : undefined;
+    });
+    const run = async (x: Executor) => {
+      const rows: Row[] = [];
+      let count = 0;
+      for (const [i, q] of statements.entries()) {
+        const spec = columns[i];
+        if (spec) {
+          for (const row of await rowsOf(x, q, spec)) rows.push(row);
+        } else count += await affected(x, q);
+      }
+      return withRows ? rows : { count };
+    };
+    // A batch crossing the bind budget must still commit or roll back as one.
+    return statements.length > 1 && isRoot(e) ? transactionOf(e, run) : run(e);
+  };
+  const updateMany = (withRows: boolean) => async (e: Executor, a: Args) => {
+    // 6 counts no rows here and 7 the rows matched, so neither can be matched.
+    if (changes(a.data).length === 0) fail("updateMany needs data");
+    const q = head("UPDATE", " SET ");
+    assignments(q, m, a.data);
+    filter(q, a.where);
+    return withRows
+      ? rowsOf(e, q, returning(q, m, a.select))
+      : { count: await affected(e, q) };
+  };
   return {
     findMany: op("findMany", FIND, (e, a) => read(e, m, a)),
     findFirst: op("findFirst", FIND, async (e, a) => {
@@ -2285,42 +2322,29 @@ function delegate(x: Executor, m: Model, schedule?: Schedule) {
         (await read(e, m, { ...a, ...uniqueWhere(m, a.where) }, true))[0] ??
         null,
     ),
-    create: op("create", ["data"], async (e, a) => {
+    create: op("create", ["data", "select"], async (e, a) => {
       const [q] = insert(m, [a.data]) as [Sql];
-      const [row] = await rowsOf(e, q, returning(q, m));
+      const [row] = await rowsOf(e, q, returning(q, m, a.select));
       return row;
     }),
-    createMany: op("createMany", ["data", "skipDuplicates"], async (e, a) => {
-      if (!Array.isArray(a.data)) fail("createMany takes an array of rows");
-      if (a.data.length === 0) return { count: 0 };
-      const statements = insert(m, a.data);
-      if (a.skipDuplicates) {
-        for (const q of statements) q.t(" ON CONFLICT DO NOTHING");
-      }
-      const run = async (x: Executor) => {
-        let count = 0;
-        for (const q of statements) count += await affected(x, q);
-        return { count };
-      };
-      // Atomic, as one statement is on 6 and 7: on a root client the chunks
-      // share a transaction, inside a `tx` they use it.
-      return statements.length > 1 && isRoot(e)
-        ? transactionOf(e, run)
-        : run(e);
-    }),
+    createMany: op("createMany", ["data", "skipDuplicates"], createMany(false)),
+    createManyAndReturn: op(
+      "createManyAndReturn",
+      ["data", "skipDuplicates", "select"],
+      createMany(true),
+    ),
     update: op("update", ["where", "data", "select"], async (e, a) => {
       const run = updateOne(uniqueWhere(m, a.where).where, a.data, a.select);
       const [row] = await run(e);
       if (!row) throw notFound();
       return row;
     }),
-    updateMany: op("updateMany", ["where", "data"], async (e, a) => {
-      // 6 counts no rows here and 7 the rows matched, so neither can be matched.
-      if (changes(a.data).length === 0) fail("updateMany needs data");
-      const q = head("UPDATE", " SET ");
-      assignments(q, m, a.data);
-      return { count: await affected(e, filter(q, a.where)) };
-    }),
+    updateMany: op("updateMany", ["where", "data"], updateMany(false)),
+    updateManyAndReturn: op(
+      "updateManyAndReturn",
+      ["where", "data", "select"],
+      updateMany(true),
+    ),
     upsert: op(
       "upsert",
       ["where", "create", "update", "select"],

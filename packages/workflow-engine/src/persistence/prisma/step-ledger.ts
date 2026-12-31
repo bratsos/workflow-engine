@@ -76,13 +76,10 @@ function mapPatch(patch: StepRecordPatch): Record<string, unknown> {
 
 export interface PrismaStepLedgerOptions {
   /**
-   * Database type. Defaults to "postgresql". On Postgres `claim` is an
-   * insert-if-absent through `createMany({ skipDuplicates: true })` (an
-   * `ON CONFLICT DO NOTHING`) followed by a read-back, so a replay that
-   * re-claims completed steps never raises a unique violation — which would
-   * abort a consumer's enclosing transaction (`25P02`). SQLite has no
-   * `skipDuplicates`; it keeps the create-and-catch path, which is safe there
-   * because SQLite does not poison the transaction on a constraint error.
+   * Defaults to PostgreSQL. There and on Prisma 8 SQLite, a conflict
+   * returns no row instead of raising a unique violation (which aborts a
+   * PostgreSQL transaction). Native SQLite uses create-and-catch because
+   * its client does not support skipDuplicates.
    */
   databaseType?: "postgresql" | "sqlite";
 }
@@ -126,20 +123,27 @@ export class PrismaStepLedger implements StepLedger {
         : {}),
     };
 
-    if (this.databaseType === "postgresql") {
-      // ON CONFLICT DO NOTHING + read-back: no statement error inside the
-      // caller's transaction when the row already exists.
-      const { count } = await this.prisma.workflowStep.createMany({
-        data: [data],
-        skipDuplicates: true,
-      });
+    if (
+      this.databaseType === "postgresql" ||
+      this.prisma.$databaseType === "sqlite"
+    ) {
+      const steps = this.prisma.workflowStep;
+      const args = { data: [data], skipDuplicates: true };
+      let created = false;
+      if (steps.createManyAndReturn) {
+        const [inserted] = await steps.createManyAndReturn(args);
+        if (inserted) return { created: true, record: mapStep(inserted) };
+      } else {
+        created = (await steps.createMany(args)).count > 0;
+      }
+      // A conflicting insert may only become visible in the next statement.
       const row = await this.get(record.stageRecordId, record.stepId);
       if (!row) {
         throw new Error(
           `Durable step "${record.stepId}" could not be read back after claim`,
         );
       }
-      return { created: count > 0, record: row };
+      return { created, record: row };
     }
 
     try {
@@ -182,7 +186,7 @@ export class PrismaStepLedger implements StepLedger {
     expected: StepRecordExpectation,
     patch: StepRecordPatch,
   ): Promise<{ applied: boolean; record: StepRecord | null }> {
-    const { count } = await this.prisma.workflowStep.updateMany({
+    const args = {
       where: {
         stageRecordId,
         stepId,
@@ -194,9 +198,17 @@ export class PrismaStepLedger implements StepLedger {
           : {}),
       },
       data: mapPatch(patch),
-    });
+    };
+    const steps = this.prisma.workflowStep;
+    let applied = false;
+    if (steps.updateManyAndReturn) {
+      const [updated] = await steps.updateManyAndReturn(args);
+      if (updated) return { applied: true, record: mapStep(updated) };
+    } else {
+      applied = (await steps.updateMany(args)).count > 0;
+    }
     const record = await this.get(stageRecordId, stepId);
-    return { applied: count > 0 && record !== null, record };
+    return { applied: applied && record !== null, record };
   }
 
   async list(stageRecordId: string): Promise<StepRecord[]> {
@@ -252,11 +264,32 @@ export class PrismaStepLedger implements StepLedger {
     await this.prisma.workflowStep.deleteMany({ where: { stageRecordId } });
   }
 
+  async clearForAgePurge(
+    stageRecordIds: readonly string[],
+    releaseSignals: (
+      signals: readonly Pick<StepRecord, "stageRecordId" | "stepId">[],
+    ) => Promise<void>,
+  ): Promise<boolean> {
+    if (!hasBaseReads(this, PrismaStepLedger.prototype, ["list", "clear"]))
+      return false;
+    for (let i = 0; i < stageRecordIds.length; i += 400) {
+      const stageRecordId = { in: stageRecordIds.slice(i, i + 400) };
+      const signals = await this.prisma.workflowStep.findMany({
+        where: { stageRecordId, kind: "signal" },
+        select: { stageRecordId: true, stepId: true },
+      });
+      if (signals.length) await releaseSignals(signals);
+      await this.prisma.workflowStep.deleteMany({ where: { stageRecordId } });
+    }
+    return true;
+  }
+
   async clearExcept(
     stageRecordId: string,
     keepStepIds: string[],
   ): Promise<void> {
     if (keepStepIds.length === 0) return this.clear(stageRecordId);
+    const keep = [...new Set(keepStepIds)];
     if (this.databaseType === "sqlite") {
       if (typeof this.prisma.$executeRaw !== "function") {
         throw new Error(
@@ -266,12 +299,27 @@ export class PrismaStepLedger implements StepLedger {
       await this.prisma.$executeRaw`
         DELETE FROM "workflow_steps"
         WHERE "stageRecordId" = ${stageRecordId}
-          AND "stepId" NOT IN (SELECT value FROM json_each(${JSON.stringify(keepStepIds)}))
+          AND "stepId" NOT IN (SELECT value FROM json_each(${JSON.stringify(keep)}))
+      `;
+      return;
+    }
+    // A NOT IN cannot be split across independent deletes: each would
+    // remove the rows the other one should preserve. Use a single bound
+    // document on native Postgres for large lists. Prisma 8 binds one array.
+    if (
+      keep.length > 400 &&
+      !this.prisma.$databaseType &&
+      this.prisma.$executeRaw
+    ) {
+      await this.prisma.$executeRaw`
+        DELETE FROM "workflow_steps"
+        WHERE "stageRecordId" = ${stageRecordId}
+          AND "stepId" NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(keep)}::jsonb))
       `;
       return;
     }
     await this.prisma.workflowStep.deleteMany({
-      where: { stageRecordId, stepId: { notIn: keepStepIds } },
+      where: { stageRecordId, stepId: { notIn: keep } },
     });
   }
 }

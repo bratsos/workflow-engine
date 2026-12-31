@@ -15,8 +15,10 @@ const clients = new WeakMap<object, EnginePrismaClient>();
 const mutations = new Set([
   "create",
   "createMany",
+  "createManyAndReturn",
   "update",
   "updateMany",
+  "updateManyAndReturn",
   "upsert",
   "delete",
   "deleteMany",

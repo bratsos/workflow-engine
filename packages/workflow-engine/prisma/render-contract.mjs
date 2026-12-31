@@ -13,7 +13,7 @@ const models = readFileSync(new URL(file, import.meta.url), "utf8")
   .replace(/^[ \t]*\/\/.*\n/gm, "")
   .trim()
   .replace(
-    /(@@index\(\[[^\]]*?)\bcreatedAt, id\]/g,
+    /(@@index\(\[(?!workflowRunId,)[^\]]*?)\bcreatedAt, id\]/g,
     "$1sort(createdAt, Desc), sort(id, Desc)]",
   )
   .replaceAll(

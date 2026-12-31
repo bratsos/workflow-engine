@@ -59,11 +59,20 @@ export async function handleRunClaimPending(
     enqueue: (postDeps: KernelDeps) => Promise<string[]>;
   }> = [];
 
+  const batch =
+    maxClaims > 1 && Number.isSafeInteger(maxClaims)
+      ? await deps.persistence.claimPendingRuns?.(maxClaims, {
+          now: deps.clock.now(),
+          serves,
+        })
+      : undefined;
   for (let i = 0; i < maxClaims; i++) {
-    const run = await deps.persistence.claimNextPendingRun({
-      now: deps.clock.now(),
-      serves,
-    });
+    const run = batch
+      ? batch[i]
+      : await deps.persistence.claimNextPendingRun({
+          now: deps.clock.now(),
+          serves,
+        });
     if (!run) break;
 
     try {

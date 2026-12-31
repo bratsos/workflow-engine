@@ -153,7 +153,11 @@ describe.skipIf(!databaseUrl)("tenant attribution PostgreSQL upgrade", () => {
   async function engineTables(target: string) {
     await admin.query(`
       CREATE TYPE "${target}"."Status" AS ENUM ('PENDING', 'RUNNING');
-      CREATE TABLE "${target}".workflow_runs (LIKE public.workflow_runs INCLUDING ALL);
+      -- Copy the insert constraint, but leave behind optional retention
+      -- indexes whose terminal predicates reference the public status enum.
+      CREATE TABLE "${target}".workflow_runs (
+        LIKE public.workflow_runs INCLUDING ALL EXCLUDING INDEXES, PRIMARY KEY (id)
+      );
       ALTER TABLE "${target}".workflow_runs ALTER COLUMN status DROP DEFAULT,
         ALTER COLUMN status TYPE "${target}"."Status" USING status::text::"${target}"."Status",
         ALTER COLUMN status SET DEFAULT 'PENDING';

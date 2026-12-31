@@ -100,19 +100,26 @@ export async function prepareExecutionGroup(
       source.reduce((max, s) => (s.attempt > max ? s.attempt : max), 0) + 1;
   }
 
+  const creates = stages.map((stage) => ({
+    workflowRunId: run.id,
+    stageId: stage.id,
+    stageName: stage.name,
+    stageNumber: workflow.getStageIndex(stage.id) + 1,
+    executionGroup: groupIndex,
+    status: "PENDING" as const,
+    config: (run.config as any)?.[stage.id] || {},
+    ...(attempt !== undefined ? { attempt } : {}),
+  }));
+  const inserted =
+    stages.length > 1 &&
+    (await deps.persistence.insertPendingStages?.(creates, createMode));
   const stagesToEnqueue: typeof stages = [];
-  for (const stage of stages) {
-    const create = {
-      workflowRunId: run.id,
-      stageId: stage.id,
-      stageName: stage.name,
-      stageNumber: workflow.getStageIndex(stage.id) + 1,
-      executionGroup: groupIndex,
-      status: "PENDING" as const,
-      config: (run.config as any)?.[stage.id] || {},
-      ...(attempt !== undefined ? { attempt } : {}),
-    };
-
+  for (const [index, stage] of stages.entries()) {
+    if (inserted && inserted.has(stage.id)) {
+      stagesToEnqueue.push(stage);
+      continue;
+    }
+    const create = creates[index]!;
     const record =
       createMode === "create"
         ? await deps.persistence.createStage(create)
@@ -161,7 +168,7 @@ export async function enqueueForLiveRun(
   return (
     (await writeForRun(deps.persistence, workflowRunId, async () => {
       const ids = await deps.jobTransport.enqueueParallel(jobs);
-      if (await deps.persistence.getRun(workflowRunId)) return ids;
+      if (await deps.persistence.getRunStatus(workflowRunId)) return ids;
       await deps.jobTransport.deleteByRunAndStages(
         workflowRunId,
         jobs.map((job) => job.stageId),

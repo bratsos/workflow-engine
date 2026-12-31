@@ -120,6 +120,175 @@ describe.skipIf(!realDatabase)("run erasure and retention", () => {
 
   const kernel = () => db.makeKernel({ services: { aiLogger: db.aiLogger } });
 
+  it("skips long waits in bulk while keeping a pending sibling eligible for repair", async () => {
+    const a = await db.seed("RUNNING", "SUSPENDED");
+    const b = await db.seed("RUNNING", "SUSPENDED");
+    const since = new Date(Date.now() + 60_000);
+    await db.client.workflowStage.updateMany({
+      where: { status: "SUSPENDED" },
+      data: { nextPollAt: new Date(since.getTime() + 60_000) },
+    });
+    await db.persistence.createStage({
+      workflowRunId: b.id,
+      stageId: "sibling",
+      stageName: "sibling",
+      executionGroup: 1,
+      stageNumber: 2,
+      status: "PENDING",
+    });
+    expect(
+      (await db.persistence.getStuckRuns(since)).map((r) => r.id),
+    ).toContain(a.id);
+    expect(
+      (await db.persistence.getStuckRuns(since, { skipWaiting: true })).map(
+        (r) => r.id,
+      ),
+    ).toEqual([b.id]);
+  });
+
+  it("merges terminal ages using updatedAt for a missing completion and returns only the selected stages", async () => {
+    const { id, stage } = await db.seed("COMPLETED", "COMPLETED");
+    await db.seed("COMPLETED", "COMPLETED");
+    await db.client.workflowRun.update({
+      where: { id },
+      data: {
+        status: "FAILED",
+        completedAt: null,
+        updatedAt: new Date("2019-01-01T00:00:00Z"),
+      },
+    });
+    const first = await db.persistence.listRunsForPurge(
+      cutoff,
+      ["COMPLETED", "FAILED", "FAILED"],
+      1,
+    );
+    expect(first).toEqual([
+      {
+        id,
+        workflowType: "kernel",
+        status: "FAILED",
+        stageRecordIds: [stage.id],
+      },
+    ]);
+  });
+
+  it("keeps live and foreign archive references across erasure chunks", async () => {
+    const run = await db.seed();
+    const other = await db.seed();
+    const ids = Array.from({ length: 401 }, (_, i) => `stage-${i}`);
+    const archive = (workflowRunId: string, stageRecordId: string) => ({
+      workflowRunId,
+      key: SUPERSEDED_ATTEMPT_KEY,
+      scope: "run" as const,
+      value: true,
+      payload: { stageRecordId },
+    });
+    await db.persistence.appendAnnotations([
+      ...ids.map((id) => archive(run.id, id)),
+      archive(run.id, other.stage.id),
+      archive(other.id, ids[0]!),
+      archive(other.id, ids[400]!),
+    ]);
+    const found = await db.persistence.listArchivedStageRecordIds!(run.id);
+    expect(new Set(found)).toEqual(new Set(ids.slice(1, 400)));
+    await db.client.idempotencyKey.createMany({
+      data: [...ids, "stage-40-other"].map((id) => ({
+        key: `job:${id}:attempt:1`,
+        commandType: "job.execute",
+        result: {},
+      })),
+    });
+    expect(await db.persistence.purgeJobKeys!(ids)).toBe(401);
+    expect(
+      await db.client.idempotencyKey.count({
+        where: { commandType: "job.execute" },
+      }),
+    ).toBe(1);
+  });
+
+  it("preserves each run's outbox sequence across multi-run appends and retries", async () => {
+    const event = (workflowRunId: string) => ({
+      workflowRunId,
+      eventType: "test",
+      payload: {},
+      causationId: "test",
+      occurredAt: old,
+    });
+    await db.persistence.appendOutboxEvents([
+      event("b"),
+      event("a"),
+      event("b"),
+    ]);
+    await db.persistence.withTransaction((tx) =>
+      tx.appendOutboxEvents([event("b"), event("a"), event("c"), event("a")]),
+    );
+    const all = await db.client.outboxEvent.findMany({
+      orderBy: [{ workflowRunId: "asc" }, { sequence: "asc" }],
+      select: { workflowRunId: true, sequence: true },
+    });
+    expect(all.map((row: any) => row.workflowRunId + row.sequence)).toEqual([
+      "a1",
+      "a2",
+      "a3",
+      "b1",
+      "b2",
+      "b3",
+      "c1",
+    ]);
+  });
+
+  it("claims a bounded priority page and bulk prepares a new group without replacing a sibling", async () => {
+    const create = (priority: number, definitionVersion?: string) =>
+      db.persistence.createRun({
+        id: `run-${priority}`,
+        workflowId: "w",
+        workflowName: "w",
+        workflowType: "kernel",
+        input: {},
+        priority,
+        definitionVersion,
+      });
+    await create(1);
+    await create(3, "v1");
+    await create(2);
+    await create(4, "v2");
+    const inputs = ["left", "right"].map((stageId, i) => ({
+      workflowRunId: "run-3",
+      stageId,
+      stageName: stageId,
+      stageNumber: i + 1,
+      executionGroup: 1,
+      status: "PENDING" as const,
+    }));
+    await db.persistence.withTransaction(async (tx) => {
+      if (!sqlite) {
+        const claimed = await tx.claimPendingRuns!(2, {
+          now: old,
+          serves: [{ workflowId: "w", version: "v1" }],
+        });
+        expect(claimed?.map((row) => row.priority)).toEqual([3, 2]);
+        expect(
+          claimed?.every(
+            (row) =>
+              row.status === "RUNNING" &&
+              row.startedAt?.getTime() === old.getTime(),
+          ),
+        ).toBe(true);
+      }
+      expect(await tx.insertPendingStages!(inputs, "upsert")).toEqual(
+        new Set(["left", "right"]),
+      );
+      expect(await tx.insertPendingStages!(inputs, "upsert")).toEqual(
+        new Set(),
+      );
+      expect((await tx.getStagesByRun("run-3")).map((s) => s.version)).toEqual([
+        1, 1,
+      ]);
+    });
+    expect(await db.persistence.getRunStatus("run-4")).toBe("PENDING");
+    expect(await db.persistence.getRunStatus("run-1")).toBe("PENDING");
+  });
+
   async function seedCall(id: string, data = {}) {
     await db.client.aICall.create({
       data: {
@@ -640,6 +809,47 @@ describe.skipIf(!realDatabase)("run erasure and retention", () => {
     expect(await db.client.workflowRun.count()).toBe(0);
     expect(await db.client.idempotencyKey.count()).toBe(0);
   }, 30_000);
+
+  it("releases only the selected run's signal wake keys before age cleanup", async () => {
+    const ended = await db.seed("COMPLETED", "COMPLETED");
+    const live = await db.seed();
+    const key = (stage: string) => JSON.stringify([stage, "signal"]);
+    for (const { stage } of [ended, live]) {
+      await db.stepLedger.claim({
+        stageRecordId: stage.id,
+        stepId: "signal",
+        kind: "signal",
+        seq: 1,
+        status: "completed",
+        attempt: 1,
+        leaseExpiresAt: null,
+        deadlineAt: null,
+        result: {},
+      });
+      await db.client.idempotencyKey.create({
+        data: {
+          key: key(stage.id),
+          commandType: "step.signal.wake",
+          result: {},
+        },
+      });
+    }
+    await db.client.idempotencyKey.create({
+      data: { key: key(ended.stage.id), commandType: "run.create", result: {} },
+    });
+    expect(
+      await kernel().dispatch({ type: "run.purge", olderThan: cutoff }),
+    ).toMatchObject({ purged: 1 });
+    const remaining = await db.client.idempotencyKey.findMany({
+      select: { commandType: true, key: true },
+      orderBy: { commandType: "asc" },
+    });
+    expect(remaining).toEqual([
+      { commandType: "run.create", key: key(ended.stage.id) },
+      { commandType: "step.signal.wake", key: key(live.stage.id) },
+    ]);
+    expect(await db.stepLedger.list(live.stage.id)).toHaveLength(1);
+  });
 
   it("keeps a written run from the age sweep and erases what the sweep leaves", async () => {
     const { id } = await db.seed();

@@ -135,6 +135,45 @@ describe(`I want the Prisma ${major} SQLite adapters to conform against a real f
     api,
   );
 
+  it("finds a served job behind more than 100 higher priority pinned jobs", async () => {
+    await resetAll();
+    const queue = createPrismaJobQueue(prisma, { databaseType: "sqlite" });
+    const jobs = Array.from({ length: 1_005 }, (_, i) => ({
+      workflowRunId: "deep-run",
+      workflowId: "wf",
+      stageId: String(i),
+      definitionVersion: "other",
+      priority: 10,
+    }));
+    const ids = await queue.enqueueParallel([
+      ...jobs,
+      {
+        ...jobs[0]!,
+        stageId: "mine",
+        definitionVersion: "current",
+        priority: 1,
+        payload: { nested: { n: 1 } },
+        leaseTimeoutMs: 4_000,
+      },
+    ]);
+    const claim = await queue.dequeue({
+      serves: [{ workflowId: "wf", version: "current" }],
+    });
+    expect(claim).toMatchObject({
+      jobId: ids.at(-1),
+      stageId: "mine",
+      attempt: 1,
+      payload: { nested: { n: 1 } },
+      leaseMs: 4_000,
+    });
+    await queue.complete(claim!.jobId, claim!);
+    expect(
+      await queue.dequeue({
+        serves: [{ workflowId: "wf", version: "current" }],
+      }),
+    ).toBeNull();
+  });
+
   aiCallLoggerConformanceSuite(
     `PrismaAICallLogger (SQLite ${major})`,
     () =>

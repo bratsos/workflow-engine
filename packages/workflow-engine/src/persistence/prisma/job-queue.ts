@@ -24,6 +24,7 @@ import {
   type JobQueue,
   type JobQueueFairness,
   type JobQueueStats,
+  type JobReadOptions,
   type JobRecord,
   LEASE_ABSOLUTE_CAP,
   LEASE_HEARTBEAT_LOST,
@@ -60,13 +61,10 @@ const MAX_DEQUEUE_ATTEMPTS = 10;
 // same head job, and every loser spends a write transaction on a failed update.
 const sqliteClaims = new WeakMap<object, Promise<DequeueResult | null>>();
 
-/**
- * How many ready rows the SQLite dequeue reads when `serves` filtering is
- * on. SQLite cannot filter on a JSON path through Prisma, so the filter is
- * applied in JS over a bounded window in the same priority order the
- * statement would have used.
- */
-const SQLITE_SERVES_SCAN_LIMIT = 100;
+// Keep each delete below SQLite's expression-depth and bind limits even
+// when every job belongs to a different run. The deletes and all insert
+// chunks still share the same transaction.
+const DELETE_BATCH_SIZE = 400;
 
 // Structural client type -- see prisma-client-type.ts.
 type PrismaClient = EnginePrismaClient;
@@ -159,19 +157,15 @@ export interface PrismaJobQueueOptions {
    */
   databaseType?: DatabaseType;
   /**
-   * Time source for deterministic tests.
-   *
-   * Does not affect PostgreSQL lease timestamps (`lockedAt`, `startedAt`),
-   * which are derived directly from the database clock. It remains the time
-   * source for the SQLite dequeue path and for timestamps written outside the
-   * raw statement (such as dead-job acknowledgements). Defaults to
-   * `() => new Date()`.
+   * Clock for dead-job acknowledgements and host-side absolute timeout sweeps.
+   * Defaults to `() => new Date()`. PostgreSQL stamps leases with its database
+   * clock. SQLite claims, heartbeats and stale-lease checks use system time.
    */
   now?: () => Date;
   /**
    * Per-group fairness for the dequeue. Omit (the default) and the claim
-   * statement is exactly the one shipped before 1.0.0-alpha.9: index scan,
-   * first row, no per-group accounting. See `JobQueueFairness`; PostgreSQL
+   * statement takes the first eligible priority-index row without
+   * per-group accounting. See `JobQueueFairness`; PostgreSQL
    * only.
    */
   fairness?: JobQueueFairness;
@@ -279,14 +273,17 @@ export class PrismaJobQueue implements JobQueue {
    * gets a new `id`; nothing outside an in-flight host holds a job id.
    */
   private enqueueDeleteFilter(jobs: EnqueueJobInput[]) {
-    return {
-      where: {
-        OR: jobs.map((job) => ({
-          workflowRunId: job.workflowRunId,
-          stageId: job.stageId,
-        })),
-      },
-    };
+    const runs = new Map<string, string[]>();
+    for (const { workflowRunId, stageId } of jobs) {
+      const stages = runs.get(workflowRunId);
+      if (stages) stages.push(stageId);
+      else runs.set(workflowRunId, [stageId]);
+    }
+    const pairs = Array.from(runs, ([workflowRunId, stages]) => ({
+      workflowRunId,
+      stageId: { in: stages },
+    }));
+    return { where: pairs.length === 1 ? pairs[0] : { OR: pairs } };
   }
 
   /**
@@ -336,16 +333,50 @@ export class PrismaJobQueue implements JobQueue {
       );
     }
 
+    const table = this.prisma.jobQueue;
+    const deletes = [];
+    for (let i = 0; i < jobs.length; i += DELETE_BATCH_SIZE) {
+      deletes.push(
+        table.deleteMany(
+          this.enqueueDeleteFilter(jobs.slice(i, i + DELETE_BATCH_SIZE)),
+        ),
+      );
+    }
+
+    // RETURNING has no ordering guarantee. Correlate by the exact pair
+    // (even if stages on different runs have the same ID), never by position.
+    const key = (job: Pick<EnqueueJobInput, "workflowRunId" | "stageId">) =>
+      JSON.stringify([job.workflowRunId, job.stageId]);
+    const pairs = jobs.map(key);
+    if (
+      jobs.length > 1 &&
+      table.createManyAndReturn &&
+      new Set(pairs).size === jobs.length
+    ) {
+      const results = await this.prisma.$transaction([
+        ...deletes,
+        table.createManyAndReturn({
+          data: jobs.map((job) => this.enqueueData(job)),
+          select: { id: true, workflowRunId: true, stageId: true },
+        }),
+      ]);
+      const rows: { id: string; workflowRunId: string; stageId: string }[] =
+        results[deletes.length];
+      const ids = new Map(rows.map((row) => [key(row), row.id]));
+      return pairs.map((pair) => ids.get(pair)!);
+    }
+
+    // Also preserves legacy behaviour for duplicate inputs on old schemas
+    // without the pair constraint, where the returned IDs are ambiguous.
     const results = await this.prisma.$transaction([
-      this.prisma.jobQueue.deleteMany(this.enqueueDeleteFilter(jobs)),
+      ...deletes,
       ...jobs.map((job) =>
-        this.prisma.jobQueue.create({ data: this.enqueueData(job) }),
+        table.create({ data: this.enqueueData(job), select: { id: true } }),
       ),
     ]);
-
-    // results[0] is the deleteMany BatchPayload; the creates follow in order.
-    const created = (results as Array<{ id: string }>).slice(1);
-    return created.map((r) => r.id);
+    return (results as Array<{ id: string }>)
+      .slice(deletes.length)
+      .map((row) => row.id);
   }
 
   /**
@@ -377,14 +408,22 @@ export class PrismaJobQueue implements JobQueue {
    */
   async dequeue(options?: DequeueOptions): Promise<DequeueResult | null> {
     if (this.databaseType === "sqlite") {
-      const claim = () =>
-        options?.workflowLimits?.length
-          ? this.dequeueSqliteLimited(options, options.workflowLimits)
-          : this.dequeueSqlite(0, options?.serves, options?.leaseTimeoutMs);
+      const claim = () => this.dequeueSqlite(options);
       const turn = sqliteClaims.get(this.prisma);
       const claimed = turn ? turn.then(claim, claim) : claim();
       sqliteClaims.set(this.prisma, claimed);
-      return claimed;
+      try {
+        return await claimed;
+      } catch (error) {
+        logger.caught("Error dequeuing job:", error, {
+          workerId: this.workerId,
+        });
+        throw error;
+      } finally {
+        // A long-lived client should not retain the last job's payload.
+        if (sqliteClaims.get(this.prisma) === claimed)
+          sqliteClaims.delete(this.prisma);
+      }
     }
     return this.dequeuePostgres(
       options?.serves,
@@ -415,31 +454,6 @@ export class PrismaJobQueue implements JobQueue {
       workflowIds: serves.map((s) => s.workflowId),
       versions: serves.map((s) => s.version),
     };
-  }
-
-  /**
-   * True when this caller may claim `payload`. The JS twin of the SQL
-   * predicate below, used by the SQLite path and by the in-memory queue's
-   * conformance expectations.
-   */
-  private servesPayload(
-    payload: unknown,
-    serves?: readonly ServedDefinition[],
-  ): boolean {
-    if (serves === undefined) return true;
-    if (typeof payload !== "object" || payload === null) return true;
-    const row = payload as Record<string, unknown>;
-    const workflowId = row._workflowId;
-    // A row with no `_workflowId` is malformed (hand-inserted, or migrated
-    // from a schema that predates the field). Leave it claimable so the
-    // dead-job path can fail it, rather than stranding it PENDING forever.
-    if (typeof workflowId !== "string") return true;
-    const version = row._definitionVersion;
-    return serves.some(
-      (s) =>
-        s.workflowId === workflowId &&
-        (typeof version !== "string" || s.version === version),
-    );
   }
 
   /**
@@ -517,13 +531,18 @@ export class PrismaJobQueue implements JobQueue {
       // - Cost: the CTE aggregates every RUNNING row per claim, where the
       //   default statement stops at the first index entry. That is why
       //   fairness is opt-in; the measured difference is in the release notes.
+      // Unpinned jobs match the workflow alone. Each IN subquery is
+      // independent of the job row, so PostgreSQL can hash the served
+      // definitions once instead of rescanning unnest for every candidate.
       const result = limits?.length
         ? await this.claimPostgresLimited(limits, serves)
         : this.fairnessPath
           ? await rawFor(this.prisma, DEQUEUED_JOB_COLUMNS).$queryRaw!<
               DequeuedJobRow[]
             >`
-        WITH "group_load" AS (
+        WITH served(wf, ver) AS (
+          SELECT * FROM unnest(${servesWorkflowIds}::text[], ${servesVersions}::text[])
+        ), "group_load" AS (
           SELECT COALESCE(payload #>> ${this.fairnessPath}::text[], payload ->> '_groupKey', '') AS grp,
                  count(*) AS running
           FROM "job_queue"
@@ -551,27 +570,13 @@ export class PrismaJobQueue implements JobQueue {
                  OR j."nextPollAt" <= (now() AT TIME ZONE 'UTC'))
             AND COALESCE(g.running, 0) < ${this.fairnessLimit}::bigint
             AND (
-              -- Definition pinning, decided in the query rather than after
-              -- the claim. An inactive filter collapses the whole predicate
-              -- to true, which is how one statement serves both the
-              -- filtered and the unfiltered dequeue. The unnest of two
-              -- bound arrays is the row-value IN list a tagged template
-              -- cannot express; the NULL-version arm inside it is what
-              -- keeps an unpinned job -- enqueued before the consumer
-              -- migrated, or by a release that did not stamp the version --
-              -- claimable by any host holding its workflow.
-              ${servesActive}::boolean = false
+              NOT ${servesActive}::boolean
               OR (j.payload ->> '_workflowId') IS NULL
-              OR EXISTS (
-                SELECT 1
-                FROM unnest(${servesWorkflowIds}::text[], ${servesVersions}::text[])
-                  AS s(wf, ver)
-                WHERE s.wf = j.payload ->> '_workflowId'
-                  AND (
-                    (j.payload ->> '_definitionVersion') IS NULL
-                    OR s.ver = j.payload ->> '_definitionVersion'
-                  )
-              )
+              OR CASE WHEN (j.payload ->> '_definitionVersion') IS NULL THEN
+                (j.payload ->> '_workflowId') IN (SELECT wf FROM served)
+              ELSE (j.payload ->> '_workflowId', j.payload ->> '_definitionVersion') IN (
+                SELECT wf, ver FROM served
+              ) END
             )
           ORDER BY j.priority DESC, j."createdAt" ASC
           LIMIT 1
@@ -582,6 +587,9 @@ export class PrismaJobQueue implements JobQueue {
           : await rawFor(this.prisma, DEQUEUED_JOB_COLUMNS).$queryRaw!<
               DequeuedJobRow[]
             >`
+        WITH served(wf, ver) AS (
+          SELECT * FROM unnest(${servesWorkflowIds}::text[], ${servesVersions}::text[])
+        )
         UPDATE "job_queue"
         SET
           status = 'RUNNING',
@@ -599,27 +607,13 @@ export class PrismaJobQueue implements JobQueue {
             AND ("nextPollAt" IS NULL
                  OR "nextPollAt" <= (now() AT TIME ZONE 'UTC'))
             AND (
-              -- Definition pinning, decided in the query rather than after
-              -- the claim. An inactive filter collapses the whole predicate
-              -- to true, which is how one statement serves both the
-              -- filtered and the unfiltered dequeue. The unnest of two
-              -- bound arrays is the row-value IN list a tagged template
-              -- cannot express; the NULL-version arm inside it is what
-              -- keeps an unpinned job -- enqueued before the consumer
-              -- migrated, or by a release that did not stamp the version --
-              -- claimable by any host holding its workflow.
-              ${servesActive}::boolean = false
+              NOT ${servesActive}::boolean
               OR (payload ->> '_workflowId') IS NULL
-              OR EXISTS (
-                SELECT 1
-                FROM unnest(${servesWorkflowIds}::text[], ${servesVersions}::text[])
-                  AS s(wf, ver)
-                WHERE s.wf = payload ->> '_workflowId'
-                  AND (
-                    (payload ->> '_definitionVersion') IS NULL
-                    OR s.ver = payload ->> '_definitionVersion'
-                  )
-              )
+              OR CASE WHEN (payload ->> '_definitionVersion') IS NULL THEN
+                (payload ->> '_workflowId') IN (SELECT wf FROM served)
+              ELSE (payload ->> '_workflowId', payload ->> '_definitionVersion') IN (
+                SELECT wf, ver FROM served
+              ) END
             )
           ORDER BY priority DESC, "createdAt" ASC
           LIMIT 1
@@ -652,6 +646,7 @@ export class PrismaJobQueue implements JobQueue {
           () => [error],
         );
         await this.prisma.jobQueue.update({
+          select: { id: true },
           where: { id: job.id },
           data: {
             status: this.enums.status("FAILED"),
@@ -781,11 +776,12 @@ export class PrismaJobQueue implements JobQueue {
         }
         AND (NOT $4::boolean OR COALESCE(g.running, 0) < $6::bigint)
         AND (
-          NOT $7::boolean OR (j.payload ->> '_workflowId') IS NULL OR EXISTS (
-            SELECT 1 FROM unnest($8::text[], $9::text[]) AS s(wf, ver)
-            WHERE s.wf = j.payload ->> '_workflowId'
-              AND ((j.payload ->> '_definitionVersion') IS NULL OR s.ver = j.payload ->> '_definitionVersion')
-          )
+          NOT $7::boolean OR (j.payload ->> '_workflowId') IS NULL
+          OR CASE WHEN (j.payload ->> '_definitionVersion') IS NULL THEN
+            (j.payload ->> '_workflowId') IN (SELECT wf FROM served)
+          ELSE (j.payload ->> '_workflowId', j.payload ->> '_definitionVersion') IN (
+            SELECT wf, ver FROM served
+          ) END
         )
       ORDER BY j.priority DESC, j."createdAt" ASC
       LIMIT 1
@@ -802,7 +798,9 @@ export class PrismaJobQueue implements JobQueue {
           "postgresql",
           DEQUEUED_JOB_COLUMNS,
           `
-          WITH RECURSIVE saturated AS MATERIALIZED (
+          WITH RECURSIVE served(wf, ver) AS (
+            SELECT * FROM unnest($8::text[], $9::text[])
+          ), saturated AS MATERIALIZED (
             SELECT l.wf
             FROM unnest($1::text[], $2::integer[]) AS l(wf, cap)
             WHERE EXISTS (
@@ -858,9 +856,13 @@ export class PrismaJobQueue implements JobQueue {
     );
   }
 
-  private async dequeueSqliteLimited(
-    options: DequeueOptions,
-    limits: readonly WorkflowJobLimit[],
+  /**
+   * Read only the fields needed to compute the lease, then claim and
+   * return the job under SQLite's writer lock. The predicate on the old
+   * stamp rejects a claim/defer race even if the row is PENDING again.
+   */
+  private async dequeueSqlite(
+    options?: DequeueOptions,
   ): Promise<DequeueResult | null> {
     type Candidate = {
       id: string;
@@ -869,33 +871,47 @@ export class PrismaJobQueue implements JobQueue {
       leaseTimeoutMs: number | null;
       absoluteTimeoutMs: number | null;
     };
-    const indexed = await this.hasWorkflowClaimIndex(limits[0]!.workflowId);
+    const limits = options?.workflowLimits;
+    const limited = Boolean(limits?.length);
+    const indexed =
+      limited && (await this.hasWorkflowClaimIndex(limits![0]!.workflowId));
     const key = `COALESCE(j."workflowId", json_extract(j.payload, '$._workflowId'))`;
     const bucket = `COALESCE(':' || ${key}, '')`;
     const from = `"job_queue" j${indexed ? ` INDEXED BY "${WORKFLOW_CLAIM_INDEX}"` : ""}`;
-    const columns = `j.id, j."startedAt", j."leaseTimeoutMs", j."absoluteTimeoutMs", ${key} AS "workflowId"`;
+    const columns = `j.id, j."startedAt", j."leaseTimeoutMs", j."absoluteTimeoutMs", ${limited ? key : "NULL"} AS "workflowId"`;
+    // Apply serves before LIMIT, even on a deep queue. Uncorrelated IN
+    // lists let SQLite build the served keys once for the whole scan.
+    const serves = options?.serves;
+    const served =
+      serves === undefined
+        ? ""
+        : `AND (
+      json_type(j.payload, '$._workflowId') IS NOT 'text'
+      OR CASE WHEN json_type(j.payload, '$._definitionVersion') IS 'text' THEN
+        (json_extract(j.payload, '$._workflowId'), json_extract(j.payload, '$._definitionVersion')) IN (
+          SELECT json_extract(value, '$.workflowId'), json_extract(value, '$.version') FROM json_each($3)
+        )
+      ELSE json_extract(j.payload, '$._workflowId') IN (
+        SELECT json_extract(value, '$.workflowId') FROM json_each($3)
+      ) END
+    )`;
     const candidates = `
       SELECT ${indexed ? "j.id" : columns} FROM ${from}
       WHERE j.status = 'PENDING'
         AND (j."nextPollAt" IS NULL OR j."nextPollAt" <= $2)
-        AND ${
-          indexed
-            ? `${bucket} = e.bucket`
-            : `NOT EXISTS (SELECT 1 FROM saturated s WHERE s.wf = ${key})`
+        ${
+          !limited
+            ? ""
+            : indexed
+              ? `AND ${bucket} = e.bucket`
+              : `AND NOT EXISTS (SELECT 1 FROM saturated s WHERE s.wf = ${key})`
         }
-        AND (
-          $3 = 1
-          OR json_type(j.payload, '$._workflowId') IS NOT 'text'
-          OR EXISTS (
-            SELECT 1 FROM json_each($4) s
-            WHERE json_extract(s.value, '$.workflowId') = json_extract(j.payload, '$._workflowId')
-              AND (json_type(j.payload, '$._definitionVersion') IS NOT 'text'
-                OR json_extract(s.value, '$.version') = json_extract(j.payload, '$._definitionVersion'))
-          )
-        )
+        ${served}
       ORDER BY j.priority DESC, j."createdAt" ASC
       LIMIT 1`;
-    const sql = `
+    const sql = !limited
+      ? candidates
+      : `
       WITH RECURSIVE saturated AS MATERIALIZED (
         SELECT json_extract(l.value, '$.workflowId') AS wf
         FROM json_each($1) l
@@ -914,7 +930,8 @@ export class PrismaJobQueue implements JobQueue {
            ORDER BY j.priority DESC, j."createdAt" ASC LIMIT 1`
           : candidates
       }`;
-    const writer = rawFor(this.prisma, { id: "text" });
+    const encodedLimits = JSON.stringify(limits ?? []);
+    const encodedServes = JSON.stringify(serves ?? []);
     for (let attempt = 0; attempt < MAX_DEQUEUE_ATTEMPTS; attempt++) {
       const now = new Date();
       const [candidate] = await readPrismaSql<Candidate>(
@@ -928,135 +945,56 @@ export class PrismaJobQueue implements JobQueue {
           absoluteTimeoutMs: "int",
         },
         sql,
-        [
-          JSON.stringify(limits),
-          now,
-          options.serves === undefined ? 1 : 0,
-          JSON.stringify(options.serves ?? []),
-        ],
+        [encodedLimits, now, encodedServes],
       );
       if (!candidate) return null;
 
-      const cap =
-        limits.find(({ workflowId }) => workflowId === candidate.workflowId)
-          ?.maxConcurrent ?? null;
+      const cap = limits?.find(
+        ({ workflowId }) => workflowId === candidate.workflowId,
+      )?.maxConcurrent;
       const stamps = this.sqliteClaimTimestamps(candidate, now);
-      // Recheck the cap under SQLite's write lock, in the same statement as
-      // the claim. Bind the Date stamps in the client's own storage format.
-      // The split lets us compute them without SQL date arithmetic or
-      // holding the write lock across a JavaScript await.
-      const [claimed] = await writer.$queryRaw!<Array<{ id: string }>>`
-        UPDATE "job_queue"
-        SET status = 'RUNNING', "workerId" = ${this.workerId}, attempt = attempt + 1,
-            "lockedAt" = ${stamps.lockedAt}, "startedAt" = ${stamps.startedAt},
-            "leaseExpiresAt" = ${stamps.leaseExpiresAt}, "absoluteExpiresAt" = ${stamps.absoluteExpiresAt},
-            "updatedAt" = ${now}
-        WHERE id = ${candidate.id} AND status = 'PENDING'
-          AND "startedAt" IS ${candidate.startedAt}
-          AND ("nextPollAt" IS NULL OR "nextPollAt" <= ${now})
-          AND (${cap} IS NULL OR (
-            (SELECT count(*) FROM "job_queue" q WHERE q.status = 'RUNNING'
-              AND q."workflowId" = ${candidate.workflowId})
-            + (SELECT count(*) FROM "job_queue" q WHERE q.status = 'RUNNING'
-              AND q."workflowId" IS NULL AND json_extract(q.payload, '$._workflowId') = ${candidate.workflowId})
-          ) < ${cap})
-        RETURNING id
-      `;
-      if (!claimed) continue;
-
-      const job = await this.prisma.jobQueue.findUnique({
-        where: { id: claimed.id },
-      });
-      return job ? this.sqliteClaimResult(job, options.leaseTimeoutMs) : null;
+      // Recheck the cap under the write lock. Stop once we reach the cap.
+      // Bind dates in the client's own format, including the previous stamp.
+      const [claimed] = await readPrismaSql<DequeuedJobRow>(
+        this.prisma,
+        "sqlite",
+        DEQUEUED_JOB_COLUMNS,
+        `UPDATE "job_queue"
+        SET status = 'RUNNING', "workerId" = $1, attempt = attempt + 1,
+            "lockedAt" = $2, "startedAt" = $3,
+            "leaseExpiresAt" = $4, "absoluteExpiresAt" = $5,
+            "updatedAt" = $2
+        WHERE id = $6 AND status = 'PENDING'
+          AND "startedAt" IS $7
+          AND ("nextPollAt" IS NULL OR "nextPollAt" <= $2)
+          ${
+            cap === undefined
+              ? ""
+              : `AND NOT EXISTS (
+            SELECT 1 FROM "job_queue" q WHERE q.status = 'RUNNING'
+              AND q."workflowId" = $8
+            UNION ALL
+            SELECT 1 FROM "job_queue" q WHERE q.status = 'RUNNING'
+              AND q."workflowId" IS NULL AND json_extract(q.payload, '$._workflowId') = $8
+            LIMIT 1 OFFSET $9
+          )`
+          }
+        RETURNING id, "workflowRunId", "stageId", priority, attempt, "maxAttempts", "retryPolicy", "leaseTimeoutMs", payload, "startedAt"`,
+        [
+          this.workerId,
+          now,
+          stamps.startedAt,
+          stamps.leaseExpiresAt,
+          stamps.absoluteExpiresAt,
+          candidate.id,
+          candidate.startedAt,
+          ...(cap === undefined ? [] : [candidate.workflowId, cap - 1]),
+        ],
+      );
+      if (claimed)
+        return this.sqliteClaimResult(claimed, options?.leaseTimeoutMs);
     }
     return null;
-  }
-
-  /**
-   * SQLite implementation using optimistic locking.
-   * SQLite doesn't support FOR UPDATE SKIP LOCKED, so we use a two-step approach:
-   * 1. Find a PENDING job
-   * 2. Atomically update it (only succeeds if still PENDING)
-   * 3. If another worker claimed it, retry
-   */
-  private async dequeueSqlite(
-    attempt = 0,
-    serves?: readonly ServedDefinition[],
-    hostLeaseMs?: number,
-  ): Promise<DequeueResult | null> {
-    try {
-      if (attempt >= MAX_DEQUEUE_ATTEMPTS) {
-        return null;
-      }
-
-      const now = new Date();
-
-      // Step 1: Find the next PENDING job this caller may claim. The
-      // `serves` predicate is applied in JS rather than pushed into the
-      // query: Prisma's SQLite connector cannot filter on a JSON path, and
-      // SQLite is the single-process development path, where a fleet
-      // running two builds against one database cannot occur. Scanning a
-      // bounded window keeps the ordering honest without a JSON index.
-      const candidates =
-        serves === undefined
-          ? await this.prisma.jobQueue.findFirst({
-              where: {
-                status: this.enums.status("PENDING"),
-                OR: [{ nextPollAt: null }, { nextPollAt: { lte: now } }],
-              },
-              orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
-            })
-          : (
-              await this.prisma.jobQueue.findMany({
-                where: {
-                  status: this.enums.status("PENDING"),
-                  OR: [{ nextPollAt: null }, { nextPollAt: { lte: now } }],
-                },
-                orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
-                take: SQLITE_SERVES_SCAN_LIMIT,
-              })
-            ).find((row: { payload: unknown }) =>
-              this.servesPayload(row.payload, serves),
-            );
-      const job = candidates ?? null;
-
-      if (!job) {
-        return null;
-      }
-
-      // Step 2: Atomically claim it (only succeeds if still PENDING)
-      const result = await this.prisma.jobQueue.updateMany({
-        where: {
-          id: job.id,
-          status: this.enums.status("PENDING"),
-          startedAt: job.startedAt,
-        },
-        data: {
-          status: this.enums.status("RUNNING"),
-          workerId: this.workerId,
-          attempt: { increment: 1 },
-          ...this.sqliteClaimTimestamps(job, now),
-        },
-      });
-
-      if (result.count === 0) {
-        // Another worker claimed it, retry (bounded to avoid unbounded
-        // recursion under heavy contention)
-        return this.dequeueSqlite(attempt + 1, serves, hostLeaseMs);
-      }
-
-      // Fetch the updated job to get the new attempt count
-      const claimedJob = await this.prisma.jobQueue.findUnique({
-        where: { id: job.id },
-      });
-
-      return claimedJob
-        ? this.sqliteClaimResult(claimedJob, hostLeaseMs)
-        : null;
-    } catch (error) {
-      logger.caught("Error dequeuing job:", error, { workerId: this.workerId });
-      throw error;
-    }
   }
 
   private sqliteClaimResult(
@@ -1178,6 +1116,7 @@ export class PrismaJobQueue implements JobQueue {
       return this.ackOutcome(jobId, result.count, "complete");
     }
     await this.prisma.jobQueue.update({
+      select: { id: true },
       where: { id: jobId },
       data: {
         status: this.enums.status("COMPLETED"),
@@ -1211,6 +1150,7 @@ export class PrismaJobQueue implements JobQueue {
       return this.ackOutcome(jobId, result.count, "suspend");
     }
     await this.prisma.jobQueue.update({
+      select: { id: true },
       where: { id: jobId },
       data: {
         status: this.enums.status("SUSPENDED"),
@@ -1256,7 +1196,11 @@ export class PrismaJobQueue implements JobQueue {
       });
       return this.ackOutcome(jobId, result.count, "defer");
     }
-    await this.prisma.jobQueue.update({ where: { id: jobId }, data });
+    await this.prisma.jobQueue.update({
+      where: { id: jobId },
+      data,
+      select: { id: true },
+    });
     logger.debug("Job deferred", { jobId, nextPollAt, reason }, () => [
       `Job ${jobId} deferred until ${nextPollAt.toISOString()}: ${reason}`,
     ]);
@@ -1272,12 +1216,14 @@ export class PrismaJobQueue implements JobQueue {
     shouldRetry: boolean = false,
     fence?: JobAckFence,
   ): Promise<JobAckOutcome> {
-    const job = await this.prisma.jobQueue.findUnique({
-      where: { id: jobId },
-      select: { attempt: true, maxAttempts: true, retryPolicy: true },
-    });
+    const job = shouldRetry
+      ? await this.prisma.jobQueue.findUnique({
+          where: { id: jobId },
+          select: { attempt: true, maxAttempts: true, retryPolicy: true },
+        })
+      : null;
 
-    if (shouldRetry && job && job.attempt < job.maxAttempts) {
+    if (job && job.attempt < job.maxAttempts) {
       // Re-queue for retry with exponential backoff
       const backoffMs = retryBackoffMs(job.attempt, job.retryPolicy);
       const nextPollAt = new Date(Date.now() + backoffMs);
@@ -1299,6 +1245,7 @@ export class PrismaJobQueue implements JobQueue {
       }
 
       await this.prisma.jobQueue.update({
+        select: { id: true },
         where: { id: jobId },
         data: {
           status: this.enums.status("PENDING"),
@@ -1328,6 +1275,7 @@ export class PrismaJobQueue implements JobQueue {
       }
 
       await this.prisma.jobQueue.update({
+        select: { id: true },
         where: { id: jobId },
         data: {
           status: this.enums.status("FAILED"),
@@ -1412,10 +1360,81 @@ export class PrismaJobQueue implements JobQueue {
       .count;
   }
 
-  async getJobsByWorkflowRun(workflowRunId: string): Promise<JobRecord[]> {
+  async getJobsByWorkflowRun(
+    workflowRunId: string,
+    options?: JobReadOptions,
+  ): Promise<JobRecord[]> {
     const jobs = await this.prisma.jobQueue.findMany({
-      where: { workflowRunId },
+      where: {
+        workflowRunId,
+        ...(options?.jobId !== undefined && { id: options.jobId }),
+        ...(options?.stageId !== undefined && { stageId: options.stageId }),
+        ...(options?.statuses && {
+          status: {
+            in: options.statuses.map((status) => this.enums.status(status)),
+          },
+        }),
+      },
+      select: {
+        id: true,
+        createdAt: true,
+        updatedAt: true,
+        workflowRunId: true,
+        workflowId: true,
+        stageId: true,
+        status: true,
+        priority: true,
+        workerId: true,
+        lockedAt: true,
+        leaseTimeoutMs: true,
+        leaseExpiresAt: true,
+        absoluteTimeoutMs: true,
+        absoluteExpiresAt: true,
+        startedAt: true,
+        completedAt: true,
+        attempt: true,
+        maxAttempts: true,
+        retryPolicy: true,
+        lastError: true,
+        nextPollAt: true,
+        ...(options?.includePayload !== false && { payload: true }),
+      },
     });
+
+    // Before the workflowId column was introduced, the identifier lived
+    // only in the payload. Resolve only these rows, in bounded sets, and
+    // extract the scalar in SQL so large job bodies stay in the database.
+    const legacy = new Map<string, string>();
+    if (options?.includePayload === false) {
+      const ids: string[] = jobs
+        .filter((job: any) => job.workflowId === null)
+        .map((job: any) => job.id);
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        if (!this.prisma.$queryRaw && !this.prisma.$queryRawUnsafe) {
+          const rows = await this.prisma.jobQueue.findMany({
+            where: { workflowRunId, id: { in: chunk } },
+            select: { id: true, payload: true },
+          });
+          for (const row of rows)
+            legacy.set(row.id, row.payload?._workflowId ?? "");
+          continue;
+        }
+        const key =
+          this.databaseType === "sqlite"
+            ? "json_extract(payload, '$._workflowId')"
+            : "payload ->> '_workflowId'";
+        const rows = await readPrismaSql<{ id: string; wf: string }>(
+          this.prisma,
+          this.databaseType,
+          { id: "text", wf: "text" },
+          `SELECT id, ${key} AS wf FROM "job_queue"
+             WHERE "workflowRunId" = $1 AND id IN (${chunk.map((_, j) => `$${j + 2}`).join(", ")})`,
+          [workflowRunId, ...chunk],
+        );
+        for (const row of rows) legacy.set(row.id, row.wf);
+      }
+    }
 
     return jobs.map((job: any) => {
       const payload = (job.payload ?? {}) as Record<string, unknown>;
@@ -1425,7 +1444,8 @@ export class PrismaJobQueue implements JobQueue {
         createdAt: job.createdAt,
         updatedAt: job.updatedAt,
         workflowRunId: job.workflowRunId,
-        workflowId: (_workflowId as string) ?? "",
+        workflowId:
+          (_workflowId as string) ?? job.workflowId ?? legacy.get(job.id) ?? "",
         stageId: job.stageId,
         status: job.status,
         priority: job.priority,
@@ -1534,10 +1554,10 @@ export class PrismaJobQueue implements JobQueue {
       // NOTE: deliberately calling `this.prisma.$queryRaw` directly rather
       // than destructuring it into a local first -- Prisma's runtime reads
       // internal state off `this` inside its own method bodies.
-      const released = await rawFor(this.prisma, { id: "text" }).$queryRaw!<
-        Array<{ id: string }>
+      const [result] = await rawFor(this.prisma, { n: "bigint" }).$queryRaw!<
+        Array<{ n: bigint | number }>
       >`
-        UPDATE "job_queue"
+        WITH swept AS (UPDATE "job_queue"
         SET
           status = 'PENDING',
           "workerId" = NULL,
@@ -1551,14 +1571,15 @@ export class PrismaJobQueue implements JobQueue {
             OR ("leaseExpiresAt" IS NULL AND "lockedAt" <
               (now() AT TIME ZONE 'UTC')
               - ${staleThresholdMs}::double precision * interval '1 millisecond'))
-        RETURNING id
+        RETURNING 1) SELECT COUNT(*) AS n FROM swept
       `;
-      if (released.length > 0) {
+      const released = Number(result?.n ?? 0);
+      if (released > 0) {
         logger.debug(
-          `Released ${released.length} stale job(s) (lease older than ${staleThresholdMs}ms by the database clock)`,
+          `Released ${released} stale job(s) (lease older than ${staleThresholdMs}ms by the database clock)`,
         );
       }
-      return released.length;
+      return released;
     }
 
     const now = new Date();
@@ -1614,10 +1635,10 @@ export class PrismaJobQueue implements JobQueue {
       // NOTE: deliberately calling `this.prisma.$queryRaw` directly rather
       // than destructuring it into a local first -- Prisma's runtime reads
       // internal state off `this` inside its own method bodies.
-      const expired = await rawFor(this.prisma, { id: "text" }).$queryRaw!<
-        Array<{ id: string }>
+      const [result] = await rawFor(this.prisma, { n: "bigint" }).$queryRaw!<
+        Array<{ n: bigint | number }>
       >`
-        UPDATE "job_queue"
+        WITH swept AS (UPDATE "job_queue"
         SET
           status = 'FAILED',
           "completedAt" = (now() AT TIME ZONE 'UTC'),
@@ -1628,19 +1649,20 @@ export class PrismaJobQueue implements JobQueue {
             OR ("absoluteExpiresAt" IS NULL AND "startedAt" <
               (now() AT TIME ZONE 'UTC')
               - ${absoluteTimeoutMs}::double precision * interval '1 millisecond'))
-        RETURNING id
+        RETURNING 1) SELECT COUNT(*) AS n FROM swept
       `;
-      if (expired.length > 0) {
+      const expired = Number(result?.n ?? 0);
+      if (expired > 0) {
         logger.warn(
-          `Expired ${expired.length} runaway job(s) past their absolute lease deadlines`,
+          `Expired ${expired} runaway job(s) past their absolute lease deadlines`,
           {
-            expiredCount: expired.length,
+            expiredCount: expired,
             absoluteTimeoutMs,
             workerId: this.workerId,
           },
         );
       }
-      return expired.length;
+      return expired;
     }
 
     const now = this.now();
@@ -1655,19 +1677,19 @@ export class PrismaJobQueue implements JobQueue {
 
   async expireExplicitDeadlines(): Promise<number> {
     if (this.databaseType !== "sqlite" && this.prisma.$queryRaw) {
-      const expired = await rawFor(this.prisma, { id: "text" }).$queryRaw!<
-        Array<{ id: string }>
+      const [result] = await rawFor(this.prisma, { n: "bigint" }).$queryRaw!<
+        Array<{ n: bigint | number }>
       >`
-        UPDATE "job_queue"
+        WITH swept AS (UPDATE "job_queue"
         SET status = 'FAILED',
             "completedAt" = (now() AT TIME ZONE 'UTC'),
             "updatedAt" = (now() AT TIME ZONE 'UTC'),
             "lastError" = ${absoluteCapReason}
         WHERE status = 'RUNNING'
           AND "absoluteExpiresAt" < (now() AT TIME ZONE 'UTC')
-        RETURNING id
+        RETURNING 1) SELECT COUNT(*) AS n FROM swept
       `;
-      return expired.length;
+      return Number(result?.n ?? 0);
     }
     return this.expireJobsByFilter({ absoluteExpiresAt: { lt: this.now() } });
   }
@@ -1698,7 +1720,6 @@ guardSqliteAdapter(PrismaJobQueue.prototype, [
   "fenceWhere",
   "getWorkerId",
   "servesParams",
-  "servesPayload",
   "sqliteClaimResult",
   "sqliteClaimTimestamps",
   "transactionReads",

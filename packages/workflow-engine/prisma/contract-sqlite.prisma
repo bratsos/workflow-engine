@@ -4,8 +4,9 @@
 // SQLite DateTime and Json codecs. Keep both references in step when models
 // change. See prisma/contract.prisma for the Postgres contract.
 
-// Copy these models into a Prisma 8 SQLite contract and configure the database
-// path in prisma.config.ts. The shipped schema.prisma is the model reference
+// For Prisma 8.0.1 use the output of render-contract.mjs sqlite.
+// For the pinned release candidate copy these models into the SQLite
+// contract and configure the database path in prisma.config.ts. The shipped schema.prisma is the model reference
 // for Prisma 6 and 7.
 
 model WorkflowRun {
@@ -55,22 +56,11 @@ model WorkflowRun {
   @@index([status, createdAt, id])
   @@index([workflowId, createdAt, id])
   @@index([tenantId, createdAt, id], map: "workflow_runs_tenantId_createdAt_id_idx")
-  // The claim: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED, run maxClaimsPerTick times per tick
-  // per host. The same shape job_queue already indexes, and it needs its
-  // own: the (status, createdAt DESC, id DESC) index above cannot serve it
-  // because priority is not in it, so the claim reads every PENDING row
-  // and top-N sorts it. Measured on Postgres 16, 300k runs / 60k pending:
-  // 11.8-15.1 ms before, 0.008-0.022 ms after, for 9 MB of index.
+  // Claim the next eligible run by priority and creation time, then
+  // recheck its status on update. Keep the priority direction on render.
   @@index([status, priority, createdAt])
-  // Definition versioning. The first serves a lookup narrowed to one
-  // version with no workflow. The second is the narrow stand-in for the
-  // @@index([status]) the list orderings above replaced -- a status count
-  // runs index-only off it (3.3 ms at 60k rows, against a heap scan) --
-  // and it also narrows the version-filtered claim. It does NOT cover
-  // `run.listVersions`: that handler passes no status filter and its
-  // aggregate asks for a MIN(createdAt) the index does not carry, so all
-  // three of its shapes plan a parallel sequential scan whatever is here.
+  // Version lookups and live counts. A report spanning all versions
+  // and statuses can still scan the full history.
   @@index([definitionVersion])
   @@index([status, workflowId, definitionVersion])
   @@map("workflow_runs")
@@ -134,7 +124,7 @@ model WorkflowStage {
   steps       WorkflowStep[]
 
   @@unique([workflowRunId, stageId])
-  @@index([status])
+  @@index([status, nextPollAt])
   @@index([nextPollAt])
   @@map("workflow_stages")
 }
@@ -168,7 +158,7 @@ model WorkflowStep {
   updatedAt     DateTime @onCreate(now()) @onUpdate(now())
 
   @@unique([stageRecordId, stepId])
-  @@index([stageRecordId])
+  @@index([stageRecordId, seq])
   @@map("workflow_steps")
 }
 
@@ -183,7 +173,7 @@ model WorkflowLog {
   message         String
   metadata        Json?
 
-  @@index([workflowRunId])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowStageId])
   @@map("workflow_logs")
 }
@@ -270,7 +260,7 @@ model WorkflowAnnotation {
 
   @@unique([workflowRunId, key, idempotencyKey])
   @@index([workflowRunId, key])
-  @@index([workflowRunId, createdAt])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowRunId, scope])
   @@index([workflowRunId, actorId])
   @@index([workflowStageRecordId])
@@ -308,19 +298,8 @@ model JobQueue {
   // an existing database requires collapsing any duplicate rows first --
   // see the 0.13 -> 1.0 migration guide.
   @@unique([workflowRunId, stageId])
-  // The dequeue: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED. This replaces the bare
-  // @@index([status, priority]) -- a composite whose leading columns are
-  // the same serves every lookup that one served. Carrying the createdAt
-  // tiebreak is what removes the sort node: without it a deep queue reads
-  // and sorts every PENDING row on every claim (measured on Postgres 16,
-  // flat priorities: 0.55 ms at 1,000 ready rows, 26.7 ms at 50,000; with
-  // it, 0.03 ms and 0.04 ms -- flat with depth).
-  //
-  // It costs more on disk than the index it replaces, and the reason is
-  // worth knowing: (status, priority) is almost entirely duplicate keys,
-  // which btree deduplication collapses, while adding createdAt makes
-  // every key distinct. Measured at 150,000 rows: 1 MB -> 10 MB.
+  // Filter to served, due PENDING jobs before taking one candidate.
+  // The guarded update rechecks the claim under the SQLite write lock.
   @@index([status, priority, createdAt])
   // Queue health reports the age of the oldest waiting job as
   // MIN("createdAt") within a status. Completed rows are retained rather

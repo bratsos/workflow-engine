@@ -158,6 +158,33 @@ export class InMemoryStepLedger implements StepLedger {
     await this.deleteForPurge(stageRecordId);
   }
 
+  async clearForAgePurge(
+    stageRecordIds: readonly string[],
+    releaseSignals: (
+      signals: readonly Pick<StepRecord, "stageRecordId" | "stepId">[],
+    ) => Promise<void>,
+  ): Promise<boolean> {
+    const base = InMemoryStepLedger.prototype;
+    if (
+      this.list !== base.list ||
+      this.clear !== base.clear ||
+      this.deleteForPurge !== base.deleteForPurge
+    )
+      return false;
+    const ids = new Set(stageRecordIds);
+    if (!ids.size) return true;
+    const signals = [];
+    for (const { stageRecordId, stepId, kind } of this.records.values()) {
+      if (kind === "signal" && ids.has(stageRecordId))
+        signals.push({ stageRecordId, stepId });
+    }
+    if (signals.length) await releaseSignals(signals);
+    for (const [key, record] of this.records) {
+      if (ids.has(record.stageRecordId)) this.records.delete(key);
+    }
+    return true;
+  }
+
   async deleteForPurge(stageRecordId: string): Promise<number> {
     let count = 0;
     for (const [key, record] of this.records) {

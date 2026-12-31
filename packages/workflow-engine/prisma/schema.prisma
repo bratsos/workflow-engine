@@ -77,7 +77,7 @@ model WorkflowRun {
   @@index([workflowId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
   // The claim: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED, run maxClaimsPerTick times per tick
+  // LIMIT n FOR UPDATE SKIP LOCKED, up to maxClaimsPerTick runs per tick
   // per host. The same shape job_queue already indexes, and it needs its
   // own: the (status, createdAt DESC, id DESC) index above cannot serve it
   // because priority is not in it, so the claim reads every PENDING row
@@ -90,8 +90,8 @@ model WorkflowRun {
   // runs index-only off it (3.3 ms at 60k rows, against a heap scan) --
   // and it also narrows the version-filtered claim. It does NOT cover
   // `run.listVersions`: that handler passes no status filter and its
-  // aggregate asks for a MIN(createdAt) the index does not carry, so all
-  // three of its shapes plan a parallel sequential scan whatever is here.
+  // aggregate asks for MIN(createdAt), which this index does not carry.
+  // A broad report can still scan the full history.
   @@index([definitionVersion])
   @@index([status, workflowId, definitionVersion])
   @@map("workflow_runs")
@@ -155,7 +155,7 @@ model WorkflowStage {
   steps       WorkflowStep[]
 
   @@unique([workflowRunId, stageId])
-  @@index([status])
+  @@index([status, nextPollAt])
   @@index([nextPollAt])
   @@map("workflow_stages")
 }
@@ -189,7 +189,7 @@ model WorkflowStep {
   updatedAt     DateTime @updatedAt
 
   @@unique([stageRecordId, stepId])
-  @@index([stageRecordId])
+  @@index([stageRecordId, seq])
   @@map("workflow_steps")
 }
 
@@ -204,7 +204,7 @@ model WorkflowLog {
   message         String
   metadata        Json?
 
-  @@index([workflowRunId])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowStageId])
   @@map("workflow_logs")
 }
@@ -291,7 +291,7 @@ model WorkflowAnnotation {
 
   @@unique([workflowRunId, key, idempotencyKey])
   @@index([workflowRunId, key])
-  @@index([workflowRunId, createdAt])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowRunId, scope])
   @@index([workflowRunId, actorId])
   @@index([workflowStageRecordId])

@@ -614,6 +614,7 @@ export function createKernel(config: KernelConfig): Kernel {
               "getJobsByWorkflowRun",
             ]),
             blobStore: withTransactionReads(blobStore, tx, [
+              "getMany",
               "get",
               "has",
               "list",
@@ -855,17 +856,22 @@ export function createKernel(config: KernelConfig): Kernel {
       //     trigger spurious synthesis)
       // See helpers/legacy-metadata-shim.ts for the contract.
       if (!filterCouldMatchLegacy(filters ?? {})) return persisted;
+      if (persisted.some((row) => row.key.startsWith("legacy.metadata.")))
+        return persisted;
+
+      // Modern runs have nothing to synthesize. Avoid searching their
+      // annotation history for a migration marker on every timeline read.
+      const run = await (persistence.getLegacyRunMetadata?.(workflowRunId) ??
+        persistence.getRun(workflowRunId));
+      if (!run) return persisted;
+      const synthesized = synthesizeLegacyMetadata(run, filters);
+      if (synthesized.length === 0) return persisted;
 
       const migrationCheck = await persistence.listAnnotations(workflowRunId, {
         keyPrefix: "legacy.metadata.",
         limit: 1,
       });
       if (migrationCheck.length > 0) return persisted;
-
-      const run = await persistence.getRun(workflowRunId);
-      if (!run) return persisted;
-      const synthesized = synthesizeLegacyMetadata(run, filters);
-      if (synthesized.length === 0) return persisted;
 
       const merged = [...persisted, ...synthesized].sort((a, b) => {
         const cmp = a.createdAt.getTime() - b.createdAt.getTime();

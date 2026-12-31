@@ -212,8 +212,6 @@ const COST_COLUMNS: RawColumns = {
   cost: "float",
   tokens: "bigint",
 };
-const OLDEST_COLUMNS: RawColumns = { oldest: "timestamp" };
-const COUNT_COLUMNS: RawColumns = { count: "bigint" };
 
 export interface PrismaConsoleReadPortOptions {
   statusEnumName?: string; // default "Status"
@@ -293,10 +291,10 @@ type RawTimestamp = Date | string | number | bigint;
 type RawNullableTimestamp = RawTimestamp | null;
 
 interface RawRunDetailRow extends RawRunRow {
-  input: unknown;
-  output: unknown;
-  config: unknown;
-  metadata: unknown;
+  input?: unknown;
+  output?: unknown;
+  config?: unknown;
+  metadata?: unknown;
 }
 
 interface RawStageRow {
@@ -652,9 +650,9 @@ const SEQUENCE_MAX = 2_147_483_647;
 
 /**
  * More than the statements one read issues: the run detail's on Postgres
- * are at most 18 (the run, stages, steps, two annotation cursors of three
- * statements each and the tie group's, logs, events, three of the stage
- * events, and the timeout's `SHOW`, `SET LOCAL` and restore). A read's
+ * are at most 19 (the run, stages, steps, two annotation cursors of three
+ * statements each and the tie group's, a log cursor, events, three of the stage
+ * events, and the timeout's two `set_config` statements). A read's
  * transaction may last as long as its statements may run.
  */
 const MAX_STATEMENTS_PER_READ = 20;
@@ -723,6 +721,13 @@ function fromServer(error: unknown): boolean {
   ].some((code) => typeof code === "string" && /^[0-9A-Z]{5}$/.test(code));
 }
 
+interface SqliteIndexes {
+  annotations?: string;
+  logs?: string;
+  orderedSteps?: string;
+  steps?: string;
+}
+
 export class PrismaConsoleReadPort implements ConsoleReadPort {
   readonly capabilities: ConsoleCapabilities = ALL_CAPABILITIES;
 
@@ -731,11 +736,7 @@ export class PrismaConsoleReadPort implements ConsoleReadPort {
   private readonly databaseType: "postgresql" | "sqlite";
   private readonly statementTimeoutMs: number;
   private readonly now: () => Date;
-  private indexes?: Promise<{
-    annotations?: string;
-    logs?: string;
-    steps?: string;
-  }>;
+  private indexes?: Promise<SqliteIndexes>;
 
   constructor(
     prisma: ConsolePrismaClient,
@@ -924,7 +925,7 @@ export class PrismaConsoleReadPort implements ConsoleReadPort {
    *
    * The callback receives the client to issue statements on, and every read
    * that needs more than one statement issues all of them here, inside a
-   * single transaction — a run-detail page is up to eighteen statements,
+   * single transaction — a run-detail page is up to nineteen statements,
    * and giving each its own interactive transaction would take that many
    * connections out of the consumer's pool to render one page.
    *
@@ -1020,16 +1021,18 @@ export class PrismaConsoleReadPort implements ConsoleReadPort {
           began = true;
           if (!postgres || ms === 0 || !tx.$executeRawUnsafe)
             return fn(tx, postgres);
+          // Materialize the old value before set_config mutates it. The
+          // third argument is true for transaction-local scope, just like
+          // SET LOCAL. One round trip even for a caller's nested savepoint.
           const [previous] = await this.select<{ statement_timeout: string }>(
             tx,
-            { statement_timeout: "text" },
-            "SHOW statement_timeout",
-            [],
+            { statement_timeout: "text", set_config: "text" },
+            `WITH previous AS MATERIALIZED (
+  SELECT current_setting('statement_timeout') AS statement_timeout
+)
+SELECT statement_timeout, set_config('statement_timeout', $1, true) FROM previous`,
+            [String(ms)],
           );
-          // `ms` is a validated integer, and a bare number here is
-          // milliseconds. It is the one interpolated value in this file
-          // besides the enum name.
-          await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${ms}`);
           const result = await fn(tx, true);
           // Inside a caller's transaction (a Prisma 7 savepoint) the setting
           // would outlive the read; in the read's own transaction this is a
@@ -1146,7 +1149,7 @@ export class PrismaConsoleReadPort implements ConsoleReadPort {
       paramIdx += 2;
     }
 
-    const statuses = query.filters?.status ?? [];
+    const statuses = [...new Set(query.filters?.status ?? [])];
     if (statuses.length > 0) {
       // One placeholder per status rather than `= ANY($1::"Status"[])`.
       // Passing a JS array through `$queryRawUnsafe` leaves array encoding to
@@ -1292,7 +1295,8 @@ ORDER BY sequence DESC LIMIT 1`,
     const upper = Math.min(maxSeq, after + STAGE_EVENT_WINDOW);
 
     // Two payload fields are extracted in SQL and nothing else of the payload
-    // is read (`workflow:completed` carries the run's output). The error text
+    // is read. A run boundary needs neither field, so skip JSON extraction
+    // entirely (`workflow:completed` carries the run's output). The error text
     // comes back one character over its limit so a cut is visible.
     const payloadField = (name: string) =>
       this.databaseType === "postgresql"
@@ -1305,7 +1309,7 @@ ORDER BY sequence DESC LIMIT 1`,
       client,
       STAGE_EVENT_COLUMNS,
       `SELECT sequence, "eventType", "occurredAt",
-       ${payloadField("stageId")} AS "stageId",
+       CASE WHEN "eventType" LIKE 'stage:%' THEN ${payloadField("stageId")} END AS "stageId",
        CASE WHEN "eventType" IN ('stage:retrying', 'stage:failed') THEN substr(${payloadField("error")}, 1, ${STAGE_EVENT_ERROR_LIMIT + 1}) END AS error,
        CASE WHEN "eventType" LIKE 'stage:%' THEN "causationId" END AS "causationId"
 FROM "outbox_events"
@@ -1389,13 +1393,17 @@ WHERE "workflowRunId" = ${this.param(1)} AND sequence > ${this.param(2)} AND seq
     return this.read(
       "run.detail",
       async (client, inTransaction) => {
+        // A catch-up page already has the last full run. Large outputs
+        // should cross the wire once, not once per chunk of stage history.
+        const payloads = options?.omitRunPayloads
+          ? ""
+          : `, ${["input", "output", "config", "metadata"].map((c) => this.jsonColumn(c)).join(", ")}`;
         const runRows = await this.select<RawRunDetailRow>(
           client,
-          RUN_DETAIL_COLUMNS,
+          options?.omitRunPayloads ? RUN_COLUMNS : RUN_DETAIL_COLUMNS,
           `SELECT id, "createdAt", "updatedAt", "workflowId", "workflowName", "workflowType",
        status, "startedAt", "completedAt", duration, "totalCost", "totalTokens", priority,
-       "definitionVersion", "redriveCount", "tenantId",
-       ${["input", "output", "config", "metadata"].map((c) => this.jsonColumn(c)).join(", ")}
+       "definitionVersion", "redriveCount", "tenantId"${payloads}
 FROM "workflow_runs" WHERE id = ${this.param(1)}`,
           [runId],
         );
@@ -1405,13 +1413,13 @@ FROM "workflow_runs" WHERE id = ${this.param(1)}`,
         if (!runRow) return null;
         const run = {
           ...mapRunSummary(runRow),
-          input: runRow.input,
-          output: runRow.output,
-          config: runRow.config,
-          metadata: runRow.metadata,
+          input: runRow.input ?? null,
+          output: runRow.output ?? null,
+          config: runRow.config ?? null,
+          metadata: runRow.metadata ?? null,
         };
         const after = Math.max(0, Math.floor(options?.stageEventsAfter ?? 0));
-        // The next part of a long history: two statements, not nine.
+        // The next part of a long history needs only the run and its outbox.
         if (options?.stageEventsOnly) {
           return {
             run,
@@ -1446,7 +1454,7 @@ ORDER BY "stageNumber" ASC, "stageId" ASC`,
           client,
           stageRows,
           stepLimit,
-          hints.steps,
+          hints,
         );
 
         const annotationPage = await this.readAnnotations(
@@ -1457,7 +1465,7 @@ ORDER BY "stageNumber" ASC, "stageId" ASC`,
           hints.annotations,
         );
 
-        const logRows = await this.select<RawLogRow>(
+        const logRows = await this.firstRows<RawLogRow>(
           client,
           LOG_COLUMNS,
           `SELECT id, "createdAt", "workflowRunId", "workflowStageId", level, message
@@ -1465,6 +1473,7 @@ FROM "workflow_logs"${indexedBy(hints.logs)} WHERE "workflowRunId" = ${this.para
 ORDER BY "createdAt" DESC, id DESC
 LIMIT ${logLimit + 1}`,
           [runId],
+          inTransaction,
         );
 
         const eventRows = await this.select<RawEventRow>(
@@ -1506,10 +1515,11 @@ LIMIT ${eventLimit + 1}`,
 
   /**
    * A page of the run's steps in stage order (the stages statement's order,
-   * then `seq`), read by the stage ids that statement returned, so no plan
-   * reads another run's rows. No index orders a stage's steps by `seq`, so
-   * each stage's steps are read whole and sorted: the cost is one index
-   * probe per stage and at most one page per step of the run.
+   * then `seq`), read by the stage ids that statement returned. The
+   * (stageRecordId, seq) index serves the within-stage order on Postgres.
+   * SQLite limits candidates by each stage's sequence at the page boundary
+   * before sorting across stages. An older schema without this index still
+   * gets all matching steps and sorts them.
    *
    * On Postgres each stage is read through a `LATERAL` subquery with its own
    * limit: a nested loop over the stage list whose inner side is a lookup by
@@ -1530,7 +1540,7 @@ LIMIT ${eventLimit + 1}`,
     client: ConsolePrismaClient,
     stages: RawStageRow[],
     stepLimit: number,
-    index: string | undefined,
+    hints: SqliteIndexes,
   ): Promise<RawStepRow[]> {
     if (stages.length === 0) return [];
     const columns = `s.id, s."stageRecordId", s."stepId", s.seq, s.kind, s.status, s.attempt,
@@ -1550,12 +1560,25 @@ ORDER BY st.position ASC, s.seq ASC
 LIMIT ${stepLimit + 1}`,
         [ids],
       );
+    // SQLite lacks LATERAL. Probe a covering index once per stage for
+    // the (limit+1)th step. This fixed, page-sized offset caps the number
+    // of table rows fetched per stage, except for ties on seq. No such
+    // step means the whole stage fits, so use SQLite's largest integer.
+    // Only use the probe when (stageRecordId, seq) serves BOTH searches.
+    const index = hints.orderedSteps ?? hints.steps;
+    const bound = hints.orderedSteps
+      ? `
+  AND s.seq <= coalesce((
+    SELECT e.seq FROM "workflow_steps" e${indexedBy(index)}
+    WHERE e."stageRecordId" = st.value ORDER BY e.seq LIMIT 1 OFFSET ${stepLimit}
+  ), 9223372036854775807)`
+      : "";
     return this.select<RawStepRow>(
       client,
       STEP_COLUMNS,
       `SELECT ${columns}
 FROM json_each(${this.param(1)}) AS st
-CROSS JOIN "workflow_steps" AS s${indexedBy(index)} ON s."stageRecordId" = st.value
+CROSS JOIN "workflow_steps" AS s${indexedBy(index)} ON s."stageRecordId" = st.value${bound}
 ORDER BY st.key ASC, s.seq ASC
 LIMIT ${stepLimit + 1}`,
       [JSON.stringify(ids)],
@@ -1566,20 +1589,21 @@ LIMIT ${stepLimit + 1}`,
    * The newest `limit` annotations of the run, newest first, those that
    * share a time ordered by id (by its bytes, as Postgres's `"C"` collation
    * and SQLite compare), and one more to say whether more remain. No index
-   * holds `id` after `"createdAt"`, and `ORDER BY "createdAt" DESC, id DESC
+   * on Postgres promises the bytewise ordering in a database using another
+   * collation, and `ORDER BY "createdAt" DESC, id COLLATE "C" DESC
    * LIMIT n` in one statement is planned, when the statistics expect few
    * rows for the run, as a read and sort of every annotation of the run.
    *
-   * 1. The times of the newest `limit + 1`, in the order of the run's
-   *    ("workflowRunId", "createdAt") index alone: a backward walk of the
-   *    index that stops at the limit (on Postgres a cursor, see `firstRows`;
-   *    on SQLite `INDEXED BY` that index).
+   * SQLite orders a single page directly. On Postgres, read:
+   * 1. The times of the newest `limit + 1`, following the run's
+   *    ("workflowRunId", "createdAt", id) index backwards by cursor (see
+   *    `firstRows`).
    * 2. The rows newer than the page's oldest time, the same way, with a
    *    limit of their count.
    * 3. When the page ends inside a group of annotations that share a time,
    *    the first ids of that group, with a limit of the rows still missing.
-   *    No index orders a group by id: the group is read through the run's
-   *    index and sorted, keeping only that many rows.
+   *    The group may require sorting in bytewise order, keeping only that
+   *    many rows.
    *
    * So at most `limit` rows are fetched, and `limit + 1` times; the cost is
    * a few index pages per page of rows (one heap page per row where the
@@ -1596,6 +1620,17 @@ LIMIT ${stepLimit + 1}`,
     const from = `FROM "workflow_annotations"${indexedBy(index)} WHERE "workflowRunId" = ${this.param(1)}`;
     const columns = `id, "createdAt", "workflowRunId", "workflowStageRecordId", attempt, scope,
        "scopeId", "actorKind", "actorId", key, ${this.jsonColumn("value")}`;
+    // SQLite's BINARY collation already compares ids bytewise. With the
+    // ordered composite index, ties of any size are one bounded index walk.
+    if (this.databaseType === "sqlite") {
+      const rows = await this.select<RawAnnotationRow>(
+        client,
+        ANNOTATION_COLUMNS,
+        `SELECT ${columns} ${from} ORDER BY "createdAt" DESC, id DESC LIMIT ${limit + 1}`,
+        [runId],
+      );
+      return { rows: rows.slice(0, limit), more: rows.length > limit };
+    }
     const times = await this.firstRows<{ createdAt: unknown }>(
       client,
       { createdAt: "timestamp" },
@@ -1612,8 +1647,11 @@ LIMIT ${stepLimit + 1}`,
           Buffer.compare(Buffer.from(b.id), Buffer.from(a.id)),
       );
     if (times.length === 0) return { rows: [], more: false };
-    if (times.length <= limit) {
-      // Every annotation of the run: at most `limit` rows.
+    if (
+      times.length <= limit ||
+      time(times[limit - 1]!) !== time(times[limit]!)
+    ) {
+      // The page contains every row tied at its oldest timestamp.
       const rows = await this.firstRows<RawAnnotationRow>(
         client,
         ANNOTATION_COLUMNS,
@@ -1621,7 +1659,7 @@ LIMIT ${stepLimit + 1}`,
         [runId],
         inTransaction,
       );
-      return { rows: sorted(rows), more: false };
+      return { rows: sorted(rows), more: times.length > limit };
     }
     // The page's oldest time, and how many of its rows are newer.
     const oldest = times[limit - 1]!;
@@ -1639,18 +1677,14 @@ LIMIT ${stepLimit + 1}`,
             inTransaction,
           )
         : [];
-    if (newer === limit) return { rows: sorted(rows), more: true };
     // The page ends inside the group at `oldest`: its first ids. The fence
     // keeps the planner from walking the primary key in id order and
     // filtering the whole table for the group's rows.
-    const fence = this.databaseType === "postgresql" ? "OFFSET 0" : "LIMIT -1";
-    const order =
-      this.databaseType === "postgresql" ? `id COLLATE "C" DESC` : "id DESC";
     const group = await this.select<RawAnnotationRow>(
       client,
       ANNOTATION_COLUMNS,
-      `SELECT * FROM (SELECT ${columns} ${from} AND "createdAt" = ${this.timestampParam(2)} ${fence}) g
-ORDER BY ${order}
+      `SELECT * FROM (SELECT ${columns} ${from} AND "createdAt" = ${this.timestampParam(2)} OFFSET 0) g
+ORDER BY id COLLATE "C" DESC
 LIMIT ${limit - newer}`,
       [runId, at],
     );
@@ -1664,13 +1698,11 @@ LIMIT ${limit - newer}`,
    * the whole table; naming the index leaves the planner no other choice.
    * Only a full index (not partial) whose leading key columns are the
    * statement's, by plain column and the default collation, can serve it;
-   * the one with the fewest key columns is named. A schema without one
-   * reads that table unnamed. Read once, and again after a statement fails
-   * on an index (see `getRunDetail`).
+   * prefer the ordered index and fall back to a shorter prefix for older
+   * schemas. A schema without one reads that table unnamed. Read once,
+   * and again after a statement fails on an index (see `getRunDetail`).
    */
-  private sqliteIndexes(
-    client: ConsolePrismaClient,
-  ): Promise<{ annotations?: string; logs?: string; steps?: string }> {
+  private sqliteIndexes(client: ConsolePrismaClient): Promise<SqliteIndexes> {
     if (this.databaseType !== "sqlite") return Promise.resolve({});
     this.indexes ??= this.select<{ tbl: string; name: string; cols: string }>(
       client,
@@ -1698,8 +1730,13 @@ ORDER BY l.name`,
               (a, b) => a.cols.split(",").length - b.cols.split(",").length,
             )[0]?.name;
         return {
-          annotations: find("workflow_annotations", "workflowRunId,createdAt"),
-          logs: find("workflow_logs", "workflowRunId"),
+          annotations:
+            find("workflow_annotations", "workflowRunId,createdAt,id") ??
+            find("workflow_annotations", "workflowRunId,createdAt"),
+          logs:
+            find("workflow_logs", "workflowRunId,createdAt,id") ??
+            find("workflow_logs", "workflowRunId"),
+          orderedSteps: find("workflow_steps", "stageRecordId,seq"),
           steps: find("workflow_steps", "stageRecordId"),
         };
       },
@@ -1725,70 +1762,55 @@ ORDER BY l.name`,
     // value, and a bound past it would be refused by Postgres.
     const after = Math.max(-1, Math.floor(afterSequence));
     if (after >= SEQUENCE_MAX) return [];
-    // Two statements, so that neither plan depends on the table's
-    // statistics: the first row after the cursor is a forward probe of the
-    // run's index, and the page is read within the next `limit` sequences
-    // from it. A single `sequence > $2 ORDER BY sequence LIMIT n` is planned as
-    // a sort of the run's whole remaining range when the planner expects
-    // fewer than `n` rows (no statistics, or stale ones).
-    const rows = await this.read("run.events.tail", async (client) => {
-      const start = await this.select<RawEventTopRow>(
-        client,
-        EVENT_TOP_COLUMNS,
-        `SELECT sequence FROM "outbox_events" WHERE "workflowRunId" = ${this.param(1)} AND sequence > ${this.param(2)}
-ORDER BY sequence ASC LIMIT 1`,
-        [runId, after],
-      );
-      if (!start[0]) return [];
-      const first = toNumber(start[0].sequence);
-      return this.select<RawEventRow>(
-        client,
-        EVENT_COLUMNS,
-        `SELECT id, "workflowRunId", sequence, "eventType", "occurredAt", "publishedAt", "outbox_events"."deliveryClaim",
+    // First probe the next retained sequence, then read at most one page
+    // of sequences starting there, in a single snapshot. A plain open-ended
+    // range with LIMIT can sort the run's entire remaining range when the
+    // planner estimates too few rows. Widen before adding near INT_MAX.
+    const rows = await this.query<RawEventRow>(
+      "run.events.tail",
+      EVENT_COLUMNS,
+      `WITH first_row AS MATERIALIZED (
+  SELECT sequence FROM "outbox_events"
+  WHERE "workflowRunId" = ${this.param(1)} AND sequence > ${this.param(2)}
+  ORDER BY sequence ASC LIMIT 1
+)
+SELECT id, "workflowRunId", sequence, "eventType", "occurredAt", "publishedAt", "outbox_events"."deliveryClaim",
        "retryCount", "dlqAt"
-FROM "outbox_events" WHERE "workflowRunId" = ${this.param(1)} AND sequence >= ${this.param(2)} AND sequence <= ${this.param(3)}
+FROM "outbox_events" WHERE "workflowRunId" = ${this.param(3)}
+  AND sequence >= (SELECT sequence FROM first_row)
+  AND sequence <= (SELECT CAST(sequence AS BIGINT) + ${clampedLimit - 1} FROM first_row)
 ORDER BY sequence ASC LIMIT ${clampedLimit}`,
-        [runId, first, Math.min(first + clampedLimit - 1, SEQUENCE_MAX)],
-      );
-    });
+      [runId, after, runId],
+    );
     return rows.map(mapRunEvent);
   }
 
   async getQueueHealth(): Promise<QueueHealth> {
-    const [
-      countsResult,
-      oldestPendingResult,
-      leasesResult,
-      overduePollsResult,
-    ] = await this.read("queue.health", async (client) =>
-      Promise.all([
-        this.select<{ status: string; count: unknown }>(
-          client,
-          { status: "text", count: "bigint" },
-          `SELECT ${this.databaseType === "postgresql" ? "status::text" : "status"} AS status, count(*) AS count FROM "job_queue" GROUP BY status`,
-          [],
-        ),
-        this.select<{ oldest: RawNullableTimestamp }>(
-          client,
-          OLDEST_COLUMNS,
-          `SELECT min("createdAt") AS oldest FROM "job_queue" WHERE status = ${this.statusParam(1)}`,
-          ["PENDING"],
-        ),
-        this.select<{ oldest: RawNullableTimestamp }>(
-          client,
-          OLDEST_COLUMNS,
-          `SELECT min("lockedAt") AS oldest FROM "job_queue" WHERE status = ${this.statusParam(1)} AND "lockedAt" IS NOT NULL`,
-          ["RUNNING"],
-        ),
-        this.select<{ count: unknown }>(
-          client,
-          COUNT_COLUMNS,
-          `SELECT count(*) AS count FROM "job_queue" WHERE status = ${this.statusParam(1)} AND "nextPollAt" IS NOT NULL AND "nextPollAt" <= ${this.timestampParam(2)}`,
-          ["SUSPENDED", this.timestampValue(this.now())],
-        ),
-      ]),
+    // All four figures share a snapshot and a round trip. Keep the probes
+    // uncorrelated: the optimizer can count by status on a covering index
+    // without fetching lockedAt/nextPollAt for every retained terminal job.
+    const countsResult = await this.query<{
+      status: string;
+      count: unknown;
+      pending: RawNullableTimestamp;
+      lease: RawNullableTimestamp;
+      overdue: unknown;
+    }>(
+      "queue.health",
+      {
+        status: "text",
+        count: "bigint",
+        pending: "timestamp",
+        lease: "timestamp",
+        overdue: "bigint",
+      },
+      `SELECT ${this.databaseType === "postgresql" ? "status::text" : "status"} AS status, count(*) AS count,
+       (SELECT "createdAt" FROM "job_queue" WHERE status = ${this.statusParam(1)} ORDER BY "createdAt" LIMIT 1) AS pending,
+       (SELECT min("lockedAt") FROM "job_queue" WHERE status = ${this.statusParam(2)} AND "lockedAt" IS NOT NULL) AS lease,
+       (SELECT count(*) FROM "job_queue" WHERE status = ${this.statusParam(3)} AND "nextPollAt" <= ${this.timestampParam(4)}) AS overdue
+FROM "job_queue" GROUP BY status`,
+      ["PENDING", "RUNNING", "SUSPENDED", this.timestampValue(this.now())],
     );
-
     const countsByStatus = Object.fromEntries(
       CONSOLE_STATUSES.map((status) => [status, 0]),
     ) as Record<ConsoleStatus, number>;
@@ -1801,9 +1823,9 @@ ORDER BY sequence ASC LIMIT ${clampedLimit}`,
 
     return {
       countsByStatus,
-      oldestPendingAt: toDate(oldestPendingResult[0]?.oldest),
-      oldestLeaseAt: toDate(leasesResult[0]?.oldest),
-      overduePolls: toNumber(overduePollsResult[0]?.count),
+      oldestPendingAt: toDate(countsResult[0]?.pending),
+      oldestLeaseAt: toDate(countsResult[0]?.lease),
+      overduePolls: toNumber(countsResult[0]?.overdue),
     };
   }
 

@@ -444,6 +444,41 @@ if (!DATABASE_URL) {
       expect(await reader().getRunDetail("nope")).toBeNull();
     });
 
+    it("skips run payload columns on catch-up requests without changing normal detail reads", async () => {
+      const calls: RecordedStatement[] = [];
+      const reader = createPrismaConsoleReadPort(
+        recordingClient(client, calls),
+        { databaseType: "postgresql" },
+      );
+      const response = await createWorkflowConsole({
+        reader,
+        authorize: () => true,
+      })(
+        new Request(
+          "https://console.example/console/api/runs/run-1?stageEventsOnly=1&omitRunPayloads=1",
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        run: {
+          id: "run-1",
+          input: null,
+          output: null,
+          config: null,
+          metadata: null,
+        },
+        stageEvents: { lastSequence: 2 },
+      });
+      const sql = calls.find((c) =>
+        c.sql.includes('FROM "workflow_runs"'),
+      )!.sql;
+      expect(sql).not.toMatch(/\b(input|output|config|metadata)\b/i);
+      const ordinary = await reader.getRunDetail("run-1", {
+        stageEventsOnly: true,
+      });
+      expect(ordinary?.run.input).toBeTruthy();
+    });
+
     it("reads the attempt history's events of a run past a sequence, with only their stage and error, and reports a purged or broken range as incomplete", async () => {
       await prisma.workflowRun.createMany({
         data: [
@@ -1146,7 +1181,7 @@ FROM generate_series(1, 7) g`,
                 const statements = calls.filter((c) =>
                   c.sql.includes('"outbox_events"'),
                 );
-                expect(statements).toHaveLength(2);
+                expect(statements).toHaveLength(1);
                 let pages = 0;
                 for (const call of statements) {
                   const plan = await planOf(call.sql, call.params);
@@ -1432,7 +1467,7 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
                     "Node Type": expect.stringMatching(/^Index (Only )?Scan$/),
                     "Scan Direction": "Backward",
                     "Index Name":
-                      "workflow_annotations_workflowRunId_createdAt_idx",
+                      "workflow_annotations_workflowRunId_createdAt_id_idx",
                   });
                 }
               }
@@ -1452,16 +1487,17 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
               expect(plans["workflow_annotations@30000"], line).toHaveLength(3);
               // Stages: the run's 20 rows by an index on the run.
               expect(sum("workflow_stages@30000"), line).toBeLessThan(20);
-              // Logs and steps: no index serves their order, so a page of
-              // them reads every row of the run, through an index: the cost
-              // the console docs state ("How the events are read"), at most
-              // a page per row of the run, and never another run's rows.
+              // Log pages walk the full newest-first order through one
+              // index. Steps use a limited lookup for each stage.
               expect(sum("workflow_steps@stages"), line).toBeLessThanOrEqual(
                 100 + 1_000 * 4,
               );
               for (const rows of sizes) {
                 expect(sum(`workflow_logs@${rows}`), line).toBeLessThanOrEqual(
-                  20 + rows,
+                  20 + 201,
+                );
+                expect(plans[`workflow_logs@${rows}`]![0]).toContain(
+                  "workflow_logs_workflowRunId_createdAt_id_idx",
                 );
                 expect(sum(`workflow_steps@${rows}`), line).toBeLessThanOrEqual(
                   100 + rows,
@@ -1649,7 +1685,17 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
     });
 
     it("counts the queue and finds the oldest pending job and lease", async () => {
-      const health = await reader().getQueueHealth();
+      const calls: RecordedStatement[] = [];
+      const health = await createPrismaConsoleReadPort(
+        recordingClient(client, calls),
+        { now: () => at(100) },
+      ).getQueueHealth();
+      // One snapshot and round trip for counts, lease, pending and overdue,
+      // plus the two transaction-local timeout operations.
+      expect(calls.filter((c) => c.sql.includes('"job_queue"'))).toHaveLength(
+        1,
+      );
+      expect(calls).toHaveLength(3);
       expect(health.countsByStatus.PENDING).toBe(2);
       expect(health.countsByStatus.RUNNING).toBe(2);
       expect(health.countsByStatus.SUSPENDED).toBe(1);
@@ -1657,6 +1703,17 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
       expect(health.oldestPendingAt?.toISOString()).toBe(at(5).toISOString());
       expect(health.oldestLeaseAt?.toISOString()).toBe(at(50).toISOString());
       expect(health.overduePolls).toBe(1);
+    });
+
+    it("returns zero counts and no oldest timestamps when the grouped queue query is empty", async () => {
+      await truncateAll();
+      const health = await reader().getQueueHealth();
+      expect(Object.values(health.countsByStatus)).toEqual([
+        0, 0, 0, 0, 0, 0, 0,
+      ]);
+      expect(health.oldestPendingAt).toBeNull();
+      expect(health.oldestLeaseAt).toBeNull();
+      expect(health.overduePolls).toBe(0);
     });
 
     it("derives workers from the leases they hold", async () => {
@@ -1798,7 +1855,7 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
 
     it("actually applies statement_timeout on a root client", async () => {
       // A client that answers every read with a one-second sleep. The point
-      // is that the `SET LOCAL statement_timeout` the reader issues inside
+      // is that the transaction-local setting the reader issues inside
       // the transaction it opened really takes effect, not that listRuns is
       // slow -- pg_sleep is just the only reliable way to outrun a 200ms
       // budget.
@@ -1818,7 +1875,7 @@ WHERE n.nspname = 'console_plan_statistics' AND c.relkind = 'r'`,
                   /^SHOW |set_config/.test(sql)
                     ? rawRead(
                         tx,
-                        sql.startsWith("SHOW ")
+                        sql.includes("current_setting")
                           ? { statement_timeout: "text" }
                           : { set_config: "text" },
                       ).$queryRawUnsafe(sql, ...args)
@@ -2106,11 +2163,11 @@ VALUES ('many-t1', 'many-s1', 'first', 1, 'run', 'completed', now()),
         { now: () => at(100) },
       ).getRunDetail("run-many-stages");
       // One steps statement whatever the number of stages, so a read stays
-      // within the eighteen statements its transaction limit counts on.
+      // within the nineteen statements its transaction limit counts on.
       expect(
         calls.filter((c) => c.sql.includes('"workflow_steps" x')),
       ).toHaveLength(1);
-      expect(calls.length).toBeLessThanOrEqual(18);
+      expect(calls.length).toBeLessThanOrEqual(19);
       expect(detail?.stages).toHaveLength(66_000);
       expect(detail?.steps.map((s) => s.stepId)).toEqual([
         "first",
@@ -2165,8 +2222,22 @@ FROM generate_series(1, 5150) g`,
         recordingClient(client, calls),
         { now: () => at(100) },
       ).getRunDetail("run-tie-group");
+      const cursors = new Set(
+        calls
+          .filter(
+            (c) =>
+              c.sql.startsWith("DECLARE ") &&
+              c.sql.includes('FROM "workflow_annotations"'),
+          )
+          .map((c) => c.sql.split(" ")[1]),
+      );
       const fetched = calls
-        .filter((c) => /^FETCH |FROM "workflow_annotations"/.test(c.sql))
+        .filter(
+          (c) =>
+            c.sql.includes('FROM "workflow_annotations"') ||
+            (c.sql.startsWith("FETCH ") &&
+              cursors.has(c.sql.split(" ").at(-1))),
+        )
         .map((c) => (c.rows as unknown[]).length)
         .filter((n) => n >= 0);
       // The times of 201 rows, then 100 newer rows and the group's first 100.

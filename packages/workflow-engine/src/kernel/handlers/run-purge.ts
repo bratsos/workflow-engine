@@ -103,6 +103,8 @@ export async function handleRunPurge(
     command.olderThan,
     statuses,
     limit,
+    // Stage IDs must be refreshed after selection commits anyway.
+    { includeStageRecordIds: false },
   );
 
   const workflowRunIds = runs.map((run) => run.id);
@@ -126,6 +128,22 @@ export async function handleRunPurge(
               );
             };
             const clearLedgers = async (run: PurgeableRun) => {
+              const cleared = await postDeps.stepLedger?.clearForAgePurge?.(
+                run.stageRecordIds,
+                async (signals) => {
+                  const keys = signals.map(({ stageRecordId, stepId }) =>
+                    signalWakeKey(stageRecordId, stepId),
+                  );
+                  if (postDeps.persistence.releaseSignalWakeKeys)
+                    return postDeps.persistence.releaseSignalWakeKeys(keys);
+                  for (const key of keys)
+                    await postDeps.persistence.releaseIdempotencyKey(
+                      key,
+                      SIGNAL_WAKE,
+                    );
+                },
+              );
+              if (cleared) return;
               for (const stageRecordId of run.stageRecordIds) {
                 // Before the rows that name these keys. An unreadable row
                 // leaves a key behind, which must not stall retention.
@@ -143,9 +161,12 @@ export async function handleRunPurge(
               }
             };
             const clearJobsAndBlobs = async (run: PurgeableRun) => {
-              const jobs = await postDeps.jobTransport.getJobsByWorkflowRun(
+              const jobs = await (postDeps.jobTransport.getJobsForPurge?.(
                 run.id,
-              );
+              ) ??
+                postDeps.jobTransport.getJobsByWorkflowRun(run.id, {
+                  includePayload: false,
+                }));
               const stageIds = Array.from(
                 new Set(jobs.map((job) => job.stageId)),
               );
@@ -157,7 +178,8 @@ export async function handleRunPurge(
               }
               for (const prefix of runBlobPrefixes(run)) {
                 for (const key of await postDeps.blobStore.list(prefix)) {
-                  await postDeps.blobStore.delete(key);
+                  if (key.startsWith(prefix))
+                    await postDeps.blobStore.delete(key);
                 }
               }
             };
@@ -173,9 +195,12 @@ export async function handleRunPurge(
               };
               await clearLedgers(run);
               // job_queue has no foreign key to workflow_runs.
-              const jobs = await postDeps.jobTransport.getJobsByWorkflowRun(
+              const jobs = await (postDeps.jobTransport.getJobsForPurge?.(
                 run.id,
-              );
+              ) ??
+                postDeps.jobTransport.getJobsByWorkflowRun(run.id, {
+                  includePayload: false,
+                }));
               if (!(await eligible(run.id))) continue;
               const stageIds = Array.from(
                 new Set(jobs.map((job) => job.stageId)),
@@ -189,7 +214,8 @@ export async function handleRunPurge(
               for (const prefix of runBlobPrefixes(run)) {
                 const keys = await postDeps.blobStore.list(prefix);
                 for (const key of keys) {
-                  await postDeps.blobStore.delete(key);
+                  if (key.startsWith(prefix))
+                    await postDeps.blobStore.delete(key);
                 }
               }
               // Keep the cleanup keys reachable until every port succeeds.
@@ -349,9 +375,21 @@ export async function handleTargetedRunPurge(
       // exist: a failure here leaves everything needed to repeat the request.
       phase = "blobs";
       for (const prefix of prefixes) {
-        for (const key of await blobStore.list(prefix)) {
-          if (!key.startsWith(prefix)) continue;
-          if (await blobStore.deleteForPurge(key)) removed.blobs++;
+        // SQLite LIKE can return case variants. Never erase one of those.
+        const keys = (await blobStore.list(prefix)).filter((key) =>
+          key.startsWith(prefix),
+        );
+        if (blobStore.deleteManyForPurge && keys.length > 1) {
+          // Account for each committed page even if a later page fails.
+          for (let i = 0; i < keys.length; i += 400) {
+            removed.blobs += await blobStore.deleteManyForPurge(
+              keys.slice(i, i + 400),
+            );
+          }
+        } else {
+          for (const key of keys) {
+            if (await blobStore.deleteForPurge(key)) removed.blobs++;
+          }
         }
       }
       phase = "aiCalls";
