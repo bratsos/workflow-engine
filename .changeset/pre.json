@@ -60,6 +60,7 @@
     "missing-annotation-input",
     "node-invalid-hook-value",
     "non-retryable-error",
+    "ordered-workflow-reads",
     "outbox-at-least-once-console",
     "outbox-at-least-once-engine",
     "outbox-at-least-once-node",
