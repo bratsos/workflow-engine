@@ -41,7 +41,39 @@ describe.skipIf(!realDatabase)(
       return { ...row, key };
     }
 
-    it("cleans external data after selection commits and deletes the run last", async () => {
+    const ledgerPaths = ["batch", "individual"] as const;
+    type LedgerPath = (typeof ledgerPaths)[number];
+
+    function observeLedgerCleanup(
+      path: LedgerPath,
+      beforeClear: () => Promise<void>,
+    ) {
+      if (path === "batch") {
+        return wrapStepLedger(db.stepLedger, {
+          async clearForAgePurge(recordIds, releaseSignals) {
+            await beforeClear();
+            const cleared = await db.stepLedger.clearForAgePurge!(
+              recordIds,
+              releaseSignals,
+            );
+            expect(cleared).toBe(true);
+            return cleared;
+          },
+        });
+      }
+      return wrapStepLedger(db.stepLedger, {
+        // Model a ledger that only supports clearing one stage at a time.
+        clearForAgePurge: undefined,
+        async clear(recordId) {
+          await beforeClear();
+          await db.stepLedger.clear(recordId);
+        },
+      });
+    }
+
+    it.each(
+      ledgerPaths,
+    )("cleans external data after selection commits and deletes the run last (%s ledger)", async (path) => {
       const { id, stage, key } = await seedPurge();
       const observed: string[] = [];
       const beforeDelete = async (name: string) => {
@@ -49,11 +81,9 @@ describe.skipIf(!realDatabase)(
         observed.push(name);
       };
       const kernel = db.makeKernel({
-        stepLedger: wrapStepLedger(db.stepLedger, {
-          async clear(recordId) {
-            await beforeDelete("ledger");
-            await db.stepLedger.clear(recordId);
-          },
+        stepLedger: observeLedgerCleanup(path, async () => {
+          // A best-effort second sweep runs after the parent has gone.
+          if (!observed.includes("ledger")) await beforeDelete("ledger");
         }),
         jobTransport: override(db.jobTransport, {
           deleteByRunAndStages: async (runId, stages) => {
@@ -110,7 +140,16 @@ describe.skipIf(!realDatabase)(
         open = resolve;
       });
       return {
-        reached,
+        async waitForPause(purge: Promise<unknown>) {
+          await Promise.race([
+            reached,
+            purge.then(() => {
+              throw new Error(
+                "Purge finished without reaching the cleanup hook",
+              );
+            }),
+          ]);
+        },
         open,
         pause: () => {
           arrive();
@@ -119,17 +158,10 @@ describe.skipIf(!realDatabase)(
       };
     }
 
-    const pausing = (where: "ledger" | "blob", pause: () => Promise<void>) =>
+    const pausing = (where: LedgerPath | "blob", pause: () => Promise<void>) =>
       db.makeKernel({
         stepLedger:
-          where === "ledger"
-            ? wrapStepLedger(db.stepLedger, {
-                async clear(recordId) {
-                  await pause();
-                  await db.stepLedger.clear(recordId);
-                },
-              })
-            : db.stepLedger,
+          where === "blob" ? db.stepLedger : observeLedgerCleanup(where, pause),
         blobStore:
           where === "blob"
             ? override(db.blobStore, {
@@ -150,16 +182,16 @@ describe.skipIf(!realDatabase)(
       });
 
     it.each([
-      "ledger",
+      ...ledgerPaths,
       "blob",
     ] as const)("keeps a run and its job when it is redriven during its %s cleanup", async (where) => {
       const { id } = await seedPurge();
-      const { reached, open, pause } = pauseOnce();
+      const { waitForPause, open, pause } = pauseOnce();
       const purge = pausing(where, pause).dispatch({
         type: "run.purge",
         olderThan: new Date(),
       });
-      await reached;
+      await waitForPause(purge);
       await redrive(id);
       open();
       await expect(purge).resolves.toEqual({ purged: 0, workflowRunIds: [] });
@@ -176,7 +208,7 @@ describe.skipIf(!realDatabase)(
 
     it("recovers through run.reapStuck a job the sweep removed after its last check", async () => {
       const { id } = await seedPurge();
-      const { reached, open, pause } = pauseOnce();
+      const { waitForPause, open, pause } = pauseOnce();
       const purge = db
         .makeKernel({
           jobTransport: override(db.jobTransport, {
@@ -187,7 +219,7 @@ describe.skipIf(!realDatabase)(
           }),
         })
         .dispatch({ type: "run.purge", olderThan: new Date() });
-      await reached;
+      await waitForPause(purge);
       await redrive(id);
       open();
       await expect(purge).resolves.toEqual({ purged: 0, workflowRunIds: [] });
@@ -201,16 +233,22 @@ describe.skipIf(!realDatabase)(
       ).toEqual(["PENDING"]);
     });
 
-    it("leaves a selected run untouched when it is redriven before the sweep reaches it", async () => {
+    it.each(
+      ledgerPaths,
+    )("leaves a selected run untouched when it is redriven before the sweep reaches it (%s ledger)", async (path) => {
       const first = await seedPurge();
-      await new Promise((resolve) => setTimeout(resolve, 5));
       const second = await seedPurge();
-      const { reached, open, pause } = pauseOnce();
-      const purge = pausing("ledger", pause).dispatch({
+      // The fixture uses one fixed completedAt for all runs. Give the first
+      // run a distinct earlier completion so random IDs cannot break the tie.
+      await db.persistence.updateRun(first.id, {
+        completedAt: new Date("2019-12-31T00:00:00Z"),
+      });
+      const { waitForPause, open, pause } = pauseOnce();
+      const purge = pausing(path, pause).dispatch({
         type: "run.purge",
         olderThan: new Date(),
       });
-      await reached;
+      await waitForPause(purge);
       await redrive(second.id);
       open();
       await expect(purge).resolves.toEqual({
@@ -228,12 +266,12 @@ describe.skipIf(!realDatabase)(
 
     it("keeps a run that was redriven and finished again during the sweep", async () => {
       const { id } = await seedPurge();
-      const { reached, open, pause } = pauseOnce();
+      const { waitForPause, open, pause } = pauseOnce();
       const purge = pausing("blob", pause).dispatch({
         type: "run.purge",
         olderThan: new Date("2021-01-01T00:00:00Z"),
       });
-      await reached;
+      await waitForPause(purge);
       await redrive(id);
       await db.persistence.updateRun(id, {
         status: "COMPLETED",
