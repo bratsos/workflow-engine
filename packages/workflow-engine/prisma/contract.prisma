@@ -149,7 +149,7 @@ model WorkflowStage {
 model WorkflowStep {
   id            String             @id @onCreate(cuid(2))
   stageRecordId String
-  stage         WorkflowStage      @relation(fields: [stageRecordId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  stage         WorkflowStage      @relation(fields: [stageRecordId], references: [id], onDelete: Cascade, onUpdate: Cascade, index: "workflow_steps_stageRecordId_seq_idx")
   stepId        String
   seq           Int
   kind          String
@@ -176,7 +176,7 @@ model WorkflowLog {
   id              String             @id @onCreate(cuid(2))
   createdAt       TimestampString(3) @default(now()) @onCreate(now())
   workflowRunId   String?
-  workflowRun     WorkflowRun?       @relation(fields: [workflowRunId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  workflowRun     WorkflowRun?       @relation(fields: [workflowRunId], references: [id], onDelete: Cascade, onUpdate: Cascade, index: "workflow_logs_workflowRunId_createdAt_id_idx")
   workflowStageId String?
   workflowStage   WorkflowStage?     @relation(fields: [workflowStageId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   level           String

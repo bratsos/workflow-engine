@@ -112,6 +112,30 @@ describe(`I want the Prisma ${major} SQLite adapters to conform against a real f
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
+  it("uses composite indexes for run and stage relations without duplicate prefix indexes", async () => {
+    // Contract text alone misses indexes generated implicitly for relations.
+    const indexes = await rawFor(prisma, { tbl: "text", cols: "text" })
+      .$queryRaw`
+      SELECT t.name AS tbl, (
+        SELECT group_concat(name, ',')
+        FROM (SELECT name FROM pragma_index_info(i.name) ORDER BY seqno)
+      ) AS cols
+      FROM sqlite_master t
+      JOIN pragma_index_list(t.name) i
+      WHERE t.type = 'table' AND t.name IN (
+        'workflow_stages', 'workflow_steps', 'workflow_logs', 'workflow_annotations'
+      )`;
+    for (const [tbl, cols] of Object.entries({
+      workflow_stages: "workflowRunId,stageId",
+      workflow_steps: "stageRecordId,seq",
+      workflow_logs: "workflowRunId,createdAt,id",
+      workflow_annotations: "workflowRunId,createdAt,id",
+    })) {
+      expect(indexes).toContainEqual({ tbl, cols });
+      expect(indexes).not.toContainEqual({ tbl, cols: cols.split(",")[0] });
+    }
+  });
+
   persistenceConformanceSuite(
     `PrismaWorkflowPersistence (SQLite ${major})`,
     () =>

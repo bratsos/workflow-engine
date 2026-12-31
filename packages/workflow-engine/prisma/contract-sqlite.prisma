@@ -9,6 +9,8 @@
 // contract and configure the database path in prisma.config.ts. The shipped schema.prisma is the model reference
 // for Prisma 6 and 7.
 
+// Where a composite index starts with the foreign key, index: false
+// suppresses a redundant single-column index on the relation.
 model WorkflowRun {
   id           String @id @onCreate(cuid(2))
   createdAt    DateTime @default(now()) @onCreate(now())
@@ -96,7 +98,7 @@ model WorkflowStage {
   updatedAt      DateTime @onCreate(now()) @onUpdate(now())
   version        Int       @default(1)
   workflowRunId  String
-  workflowRun    WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade)
+  workflowRun    WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade, index: false)
   stageId        String
   stageName      String
   stageNumber    Int
@@ -136,7 +138,7 @@ model WorkflowStep {
   // "workflow_steps_stageRecordId_fkey" (stageRecordId -> workflow_stages.id
   // ON DELETE CASCADE) so deleting a stage record, or the run above it,
   // removes its ledger rows instead of orphaning them.
-  stage         WorkflowStage @relation(fields: [stageRecordId], references: [id], onDelete: Cascade)
+  stage         WorkflowStage @relation(fields: [stageRecordId], references: [id], onDelete: Cascade, index: false)
   stepId        String
   seq           Int
   kind          String
@@ -166,7 +168,7 @@ model WorkflowLog {
   id              String @id @onCreate(cuid(2))
   createdAt       DateTime @default(now()) @onCreate(now())
   workflowRunId   String?
-  workflowRun     WorkflowRun?   @relation(fields: [workflowRunId], references: [id], onDelete: Cascade)
+  workflowRun     WorkflowRun?   @relation(fields: [workflowRunId], references: [id], onDelete: Cascade, index: false)
   workflowStageId String?
   workflowStage   WorkflowStage? @relation(fields: [workflowStageId], references: [id], onDelete: Cascade)
   level           String
@@ -239,7 +241,7 @@ model WorkflowAnnotation {
   createdAt DateTime @default(now()) @onCreate(now())
 
   workflowRunId String
-  workflowRun   WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade)
+  workflowRun   WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade, index: false)
 
   workflowStageRecordId String?
   workflowStage         WorkflowStage? @relation(fields: [workflowStageRecordId], references: [id], onDelete: SetNull)
