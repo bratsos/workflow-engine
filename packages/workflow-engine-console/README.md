@@ -16,7 +16,7 @@ For that reason, `@bratsos/workflow-engine-console` never opens a database conne
 pnpm add @bratsos/workflow-engine-console
 ```
 
-`@bratsos/workflow-engine-console` declares `@bratsos/workflow-engine` as a peer dependency and is released in lockstep with it. Install it without `@alpha`: its `latest` tag is the current 1.0 alpha, and its `alpha` tag is an old version that does not install. Its version must match the engine's alpha exactly (`@bratsos/workflow-engine@alpha` does).
+`@bratsos/workflow-engine-console` declares `@bratsos/workflow-engine` as a peer dependency and is released in lockstep with it. Check the resolved versions and pin the console to the same version as the engine, including any prerelease suffix.
 
 ## Prisma 6, 7 and 8
 
@@ -163,9 +163,7 @@ export async function GET(request: Request): Promise<Response> {
   }
 
   return prisma.$transaction(async (tx) => {
-    await tx.$executeRawUnsafe(
-      `SET LOCAL app.current_tenant_id = '${session.tenantId}'`,
-    );
+    await tx.$queryRaw`SELECT set_config('app.current_tenant_id', ${session.tenantId}, true)`;
 
     const reader = createPrismaConsoleReadPort(tx);
     const handler = createWorkflowConsole({
@@ -174,7 +172,7 @@ export async function GET(request: Request): Promise<Response> {
     });
 
     return handler(request);
-  });
+  }, { isolationLevel: "RepeatableRead" });
 }
 
 export const POST = GET;
@@ -182,7 +180,7 @@ export const POST = GET;
 
 On Prisma 8 the same shape is `db.transaction(async (tx) => { const reader = createPrismaConsoleReadPort(fromPrisma8(tx, { contract: db.contract })); ... })`.
 
-A read inside your transaction leaves it with the settings it had. Prisma 6's transaction client and `fromPrisma8(tx)` have no `$transaction`: the reader sends no `SET LOCAL statement_timeout` and no isolation level, and timeout enforcement belongs to the caller who opened the transaction. Prisma 7's transaction client has a `$transaction` that opens a savepoint: the reader runs in it, sends no `SET TRANSACTION` (Prisma ignores the isolation level there, so the server raises no error per read), and with `statementTimeoutMs` above 0 sets `statement_timeout` for its own statements and restores your previous value after them. When handed a root Prisma client, the reader manages its own bounded transaction per request.
+A read inside your transaction leaves it with the settings it had. Prisma 6's transaction client and `fromPrisma8(tx)` have no `$transaction`: the reader sends no `SET LOCAL statement_timeout` and no isolation level, and timeout enforcement belongs to the caller who opened the transaction. Prisma 7's transaction client has a `$transaction` that opens a savepoint: the reader runs in it, sends no `SET TRANSACTION` (Prisma ignores the isolation level there, so the server raises no error per read), and with `statementTimeoutMs` above 0 sets `statement_timeout` for its own statements and restores your previous value after them. With a root Prisma client the reader opens one transaction per read when a timeout is configured or a run detail needs a consistent snapshot.
 
 ## Authorisation
 
@@ -349,8 +347,8 @@ The `--allow-direct-connection` flag requires explicit acknowledgement that conn
 
 The console provides seven operational views:
 - **Runs list**: Keyset-paginated list filtered by execution status, workflow ID, workflow type, definition version, and date ranges. Each row carries the run's definition version (shortened, full value on hover) with its redrive count as a `+N` suffix — filtering by version is how "show me everything still pinned to the old version" is answered.
-- **Run detail**: Definition version and redrive count alongside the run's timings and cost, plus the complete execution hierarchy including stage timelines, durable step ledger entries (kind, status, attempt, deadline, and the `externalKey` of `run` steps, so an orphaned provider-side effect can be searched for), annotations, execution logs, and outbox event streams. An **Attempts by stage** section lists each stage's attempts (start and end, why it began, how it ended, its error, its stage events, and the steps that last changed during it), so a stage that retried, in a job retry or inside `stage.pollSuspended`, is no longer shown as only its latest attempt. A cancel ends the open attempt as cancelled, a redrive starts a rerun, and a stage that started again with no event ending its previous execution shows that execution as having no recorded end. The section uses a stage's events only when they cover the run from its first outbox row (its `workflow:created`), record as many redrives as the run's row, and agree with the stage's row; when a run's events are purged, past retention or all gone, contradict each other or disagree with the stage's row, the stage falls back to the latest-attempt view and says why per-attempt history is unavailable. With actions enabled, a step with `kind === "signal"` and `status === "pending"` offers *Deliver signal* with a validated JSON payload box, and a run carrying a pinned version offers *Redrive on latest version*.
-- **Queue health**: Job distribution by status, enqueue timestamp of the oldest pending job, oldest active lock duration, and overdue polling stages.
+- **Run detail**: Definition version and redrive count alongside the run's timings and cost, plus the stage timelines, up to 200 durable step ledger entries (kind, status, attempt, deadline, and the `externalKey` of `run` steps, so an orphaned provider-side effect can be searched for), annotations, execution logs, and outbox event streams. An **Attempts by stage** section lists each stage's attempts (start and end, why it began, how it ended, its error, its stage events, and the steps that last changed during it), so a stage that retried, in a job retry or inside `stage.pollSuspended`, is no longer shown as only its latest attempt. A cancel ends the open attempt as cancelled, a redrive starts a rerun, and a stage that started again with no event ending its previous execution shows that execution as having no recorded end. The section uses a stage's events only when they cover the run from its first outbox row (its `workflow:created`), record as many redrives as the run's row, and agree with the stage's row; when a run's events are purged, past retention or all gone, contradict each other or disagree with the stage's row, the stage falls back to the latest-attempt view and says why per-attempt history is unavailable. With actions enabled, a step with `kind === "signal"` and `status === "pending"` offers *Deliver signal* with a validated JSON payload box, and a run carrying a pinned version offers *Redrive on latest version*.
+- **Queue health**: Job distribution by status, enqueue timestamp of the oldest pending job, oldest active lock duration, and overdue suspended jobs.
 - **Suspended stages**: Stages awaiting external event resumption or deferred polling schedules.
 - **Workers**: Active worker instances derived from heartbeat locks on `job_queue`, reporting active execution count, oldest active lock, and last heartbeat age.
 - **Dead letters**: Outbox events diverted to the dead-letter queue following repeated publication failures.
@@ -358,20 +356,24 @@ The console provides seven operational views:
 
 ## Performance and the indexes it needs
 
-To maintain performant queries against operational tables without degraded index scans, the workflow engine's Prisma schema includes composite indexes aligned with console queries:
+The console uses these indexes from the engine schema.
 - `workflow_runs(createdAt DESC, id DESC)`
 - `workflow_runs(status, createdAt DESC, id DESC)`
 - `workflow_runs(workflowId, createdAt DESC, id DESC)`
 - `workflow_runs(tenantId, createdAt DESC, id DESC)` for the tenant filter
 - `workflow_runs(definitionVersion)` and `workflow_runs(status, workflowId, definitionVersion)` for the version filter
 - `job_queue(status, createdAt)`
+- `workflow_stages(status, nextPollAt)` for the suspended stages view
+- `workflow_logs(workflowRunId, createdAt, id)` and `workflow_annotations(workflowRunId, createdAt, id)` for newest-first pages
+- `workflow_steps(stageRecordId, seq)` for the step ledger
+- The unique `outbox_events(workflowRunId, sequence)` for timelines and incremental reads
 - `outbox_events(dlqAt)`
 
-When upgrading existing deployments, apply these database migrations before enabling the console to avoid sequential scans over high-volume tables. The rendered Prisma 8.0.1 contract specifies descending indexes directly. Only the pinned PostgreSQL release candidate needs `mixed-order-indexes.sql`.
+Check the [query indexes](https://workflow-engine.dev/persistence/database-performance#query-indexes) against the database, including column order and sort direction. The rendered Prisma 8.0.1 contract specifies descending indexes directly. Only the pinned PostgreSQL release candidate needs `mixed-order-indexes.sql`.
 
 ### Keyset pagination
 
-Pagination over workflow runs uses keyset pagination via opaque cursors encoding `(createdAt, id)` tuples. Keyset queries translate directly into index range scans:
+Pagination over workflow runs uses keyset pagination via opaque cursors encoding `(createdAt, id)` tuples. The row-wise predicate lets the database start an ordered range scan at the last row returned.
 
 ```sql
 WHERE ("createdAt", id) < ($1::timestamptz AT TIME ZONE 'UTC', $2)
@@ -379,7 +381,11 @@ ORDER BY "createdAt" DESC, id DESC
 LIMIT 51
 ```
 
-The console deliberately does not compute total record counts and provides no arbitrary page jumping. Executing `COUNT(*)` over multi-million row run tables creates excessive query load; keyset pagination guarantees identical query plans regardless of pagination depth.
+The console omits run totals and arbitrary page jumps to avoid counting the whole table or skipping earlier pages. Rare combinations of filters can still scan many index entries. Check the actual plan for common filters, especially workflow type, version and multiple statuses.
+
+Keep the default 5-second poll interval or raise it on large installations. A queue health read takes one statement for all four metrics. It still counts every retained job by status. Cost reports aggregate all runs in their date range. Use shorter date windows or disable automatic polling with `pollIntervalMs: 0` when these reads dominate.
+
+The built-in page requests `?stageEventsAfter=N&stageEventsOnly=1&omitRunPayloads=1` for subsequent chunks of a long history. The built-in readers return null for input, output, config and metadata with `omitRunPayloads`. The Prisma reader leaves those columns out of the query. A custom reader can ignore this hint, so enforce access through your normal authorisation and row-level policies.
 
 ### Query timeouts
 
@@ -389,16 +395,16 @@ On PostgreSQL, the read port enforces a database query timeout via `statementTim
 {
   "error": {
     "code": "query_timeout",
-    "message": "runs.list timed out after 15000ms"
+    "message": "Console query \"runs.list\" was cancelled after 15000ms by statement_timeout. Narrow the filter or raise statementTimeoutMs."
   }
 }
 ```
 
 The frontend catches this error and renders an inline warning banner while maintaining filter bar interactivity, allowing operators to narrow search parameters rather than experiencing an unresponsive interface.
 
-The read's transaction has limits of its own, which follow `statementTimeoutMs`: Prisma's interactive-transaction `timeout` is twenty times it (a read runs at most eighteen statements in it; on SQLite a client's first read also runs the date-storage check, one statement before the transaction, with its wait bounded like the connection wait) and the wait for a connection to begin it is `statementTimeoutMs`; with `statementTimeoutMs: 0` neither has a limit, so Prisma's defaults (5 s, and 2 s to start) never end a read. Every limit is capped at 2,147,483,647 ms (24.8 days, the longest timer Node keeps), so any `statementTimeoutMs` up to Postgres's own maximum works. Prisma 6 and 7 take the connection wait as `maxWait`; `fromPrisma8` takes no `maxWait`, so on Prisma 8 the reader bounds the wait itself: a read whose transaction has not begun after `statementTimeoutMs` answers 504, and the transaction rolls back when it begins later. A transaction the client gave up on (Prisma's `P2028`) answers the same 504 `query_timeout`; the `ConsoleQueryTimeoutError` names the limit that fired (`limit`: `"statement_timeout"`, `"transaction"` or `"connection"`).
+The read's transaction has limits of its own, which follow `statementTimeoutMs`: Prisma's interactive-transaction `timeout` is twenty times it (a read runs at most nineteen statements in it; on SQLite a client's first read also runs the date-storage check, one statement before the transaction, with its wait bounded like the connection wait) and the wait for a connection to begin it is `statementTimeoutMs`; with `statementTimeoutMs: 0` neither has a limit, so Prisma's defaults (5 s, and 2 s to start) never end a read. Every limit is capped at 2,147,483,647 ms (24.8 days, the longest timer Node keeps), so any `statementTimeoutMs` up to Postgres's own maximum works. Prisma 6 and 7 take the connection wait as `maxWait`; `fromPrisma8` takes no `maxWait`, so on Prisma 8 the reader bounds the wait itself: a read whose transaction has not begun after `statementTimeoutMs` answers 504, and the transaction rolls back when it begins later. A transaction the client gave up on (Prisma's `P2028`) answers the same 504 `query_timeout`; the `ConsoleQueryTimeoutError` names the limit that fired (`limit`: `"statement_timeout"`, `"transaction"` or `"connection"`).
 
-The run detail reads the newest annotations, and on Postgres inside a transaction the first rows of an index order, through cursors (`DECLARE ... NO SCROLL CURSOR`, `FETCH`, `CLOSE`), so a pooler between the application and Postgres must give a read's transaction one server connection for its whole length: a transaction-scoped connection (PgBouncer's transaction mode) is enough, a statement-scoped one is not. PgBouncer itself has not been tested. A client with no `$transaction` that is not a transaction client (a wrapper of a root client that forwards only the raw methods) gets the same results from plain statements, without cursors.
+Inside a Postgres transaction the run detail reads the newest annotations and logs through cursors (`DECLARE ... NO SCROLL CURSOR`, `FETCH`, `CLOSE`), so a pooler between the application and Postgres must give a read's transaction one server connection for its whole length: a transaction-scoped connection (PgBouncer's transaction mode) is enough, a statement-scoped one is not. PgBouncer itself has not been tested. A client with no `$transaction` that is not a transaction client (a wrapper of a root client that forwards only the raw methods) gets the same results from plain statements, without cursors.
 
 SQLite has no `statement_timeout` support. On SQLite, `statementTimeoutMs` does not cancel a running query, so the `statement_timeout` response described above applies to PostgreSQL only. The connection wait does apply: SQLite runs one transaction at a time, so a read queued behind another transaction (a long write of your application, or another read) gives up after `statementTimeoutMs` on every Prisma major and answers HTTP 504 `query_timeout`, a `ConsoleQueryTimeoutError` with `limit: "connection"`, whether or not the engine's adapters (`createPrismaWorkflowPersistence`, the job queue, step ledger or blob store) are built on the same client. The reader bounds this wait itself on SQLite, because on Prisma 6 and 7 those adapters queue each transaction's begin outside Prisma's `maxWait`. The wait is measured from when the read is sent, so a bound shorter than the machine's own delay before the transaction begins (a slow begin, or a stalled event loop) also answers 504. With `statementTimeoutMs: 0` the read waits for that transaction.
 
@@ -408,7 +414,7 @@ On SQLite the read port also refuses a file that another Prisma major wrote (Pri
 
 The frontend is a single-page application built with Preact, compiled at package build time directly into string literals within the distribution bundle. Consumers run no frontend build pipelines, install no client dependencies, introduce no additional packages into their dependency tree, and load no assets from external CDNs.
 
-- **Bundle size**: Approximately 40 kB of JavaScript and 13 kB of CSS uncompressed (roughly 15 kB combined under gzip).
+- **Bundle size**: Approximately 60 KiB of JavaScript and 17 KiB of CSS uncompressed (roughly 22 KiB combined under gzip).
 - **Path-agnostic routing**: Navigation routes entirely via the URL fragment (`#/runs`, `#/runs/:id`). The server handler serves identical assets regardless of the mount path without requiring URL rewriting configuration.
 - **Adaptive polling**: Refreshes data automatically every 5 seconds by default (`pollIntervalMs`). Polling suspends when browser tabs lose focus. Polling rates can be fixed via `forcePollInterval: true`.
 - **Styling isolation**: All stylesheet rules are scoped beneath the `#workflow-console-root` container selector to prevent interference with host application layouts. Both dark and light colour schemes are supported.
@@ -427,7 +433,7 @@ The operational console separates storage queries, API serialization, and UI pre
 
 - `GET /api/meta`: System capabilities and runtime configuration
 - `GET /api/runs`: Keyset-paginated workflow runs. The Tenant ID control sends `tenantId` for an exact match. The list shows a Tenant column on pages with tenant IDs. Omit the parameter to include all runs available to the reader, including runs with no tenant ID. The filter only changes the view. Anyone who can open the console can clear it and see every tenant available to the reader.
-- `GET /api/runs/:id`: Complete run detail graph
+- `GET /api/runs/:id`: Run, stages and bounded pages of steps, annotations, logs and events. Check `truncated` and page the attempt history via `stageEvents.lastSequence` while `stageEvents.more` is true.
 - `GET /api/runs/:id/events?afterSequence=N&limit=L`: Incremental outbox event stream: the run's rows with a sequence above `N`, in order, at most `L` (`ConsoleReadPort.listRunEvents`). An answer may hold fewer than `L` rows while more remain (the Prisma reader reads at most `L` sequences past the first row it finds, so removed rows or a gap shorten it); only an empty answer means no row remains past `N`. Read again from the last sequence returned until the answer is empty.
 - `GET /api/queue`: Queue metrics and lease telemetry
 - `GET /api/suspended`: Stages waiting on external triggers

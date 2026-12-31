@@ -64,20 +64,17 @@ The Prisma queue applies [workflow runtime options](../core-concepts/workflows-a
 ### 1. `handleJob(message)`
 Execute a single pre-dequeued job. This is the optimal entry point when using platform queue integrations (like Cloudflare Queues or AWS SQS).
 
-Your consumer takes a message from the queue, passes it to the host, and handles the outcome (e.g. ack or retry):
+Pass the complete engine job envelope from the message body. Preserve its job ID, attempt, retry policy and lease fields. This example uses a push transport where the consumer schedules retries. When `fail()` already schedules the retry, acknowledge the settled delivery to avoid scheduling it twice.
 
 ```typescript
 // Example: Cloudflare Queue Handler
 export default {
   async queue(batch: MessageBatch<any>, env: Env, ctx: ExecutionContext) {
     for (const msg of batch.messages) {
+      const { startedAt, ...job } = msg.body;
       const result = await host.handleJob({
-        jobId: msg.id,
-        workflowRunId: msg.body.workflowRunId,
-        workflowId: msg.body.workflowId,
-        stageId: msg.body.stageId,
-        attempt: msg.body.attempt,
-        payload: msg.body.payload,
+        ...job,
+        startedAt: startedAt == null ? undefined : new Date(startedAt),
       });
 
       if (result.outcome === "completed" || result.outcome === "suspended") {
@@ -96,7 +93,7 @@ export default {
 };
 ```
 
-`handleJob` returns `{ outcome, error?, dead?, willRetry?, attempt?, maxAttempts?, retryDelayMs? }`. A push transport whose `fail()` cannot re-enqueue (a Cloudflare Queue consumer) uses `willRetry` and `retryDelayMs` (the built-in transports' `2^attempt` seconds) to retry the message itself; `dead: true` means the message was failed and acknowledged up front and must not be retried. The transport's `maxAttempts` is the retry budget; a job whose run was cancelled, or whose run is pinned to a definition version this build does not serve, is handled the same way as on the Node host (see [Execution Model](../core-concepts/execution-model.md#ghost-job-guard)). If you deliver job messages through your own queue and built the message yourself, resolve a spilled payload first with `createPayloadSpill({ blobStore }).unpack(msg.payload)` (see [Kernel and Ports](../core-concepts/kernel-and-ports.md#job-payloads-opt-in-at-wiring)).
+`handleJob` returns `{ outcome, error?, dead?, willRetry?, attempt?, maxAttempts?, retryDelayMs? }`. A push transport whose `fail()` cannot re-enqueue (a Cloudflare Queue consumer) uses `willRetry` and `retryDelayMs` to retry the message itself; `dead: true` means the message was failed and acknowledged up front and must not be retried. The transport's `maxAttempts` is the retry budget; a job whose run was cancelled, or whose run is pinned to a definition version this build does not serve, is handled the same way as on the Node host (see [Execution Model](../core-concepts/execution-model.md#ghost-job-guard)). If you deliver job messages through your own queue and built the message yourself, resolve a spilled payload first with `createPayloadSpill({ blobStore }).unpack(msg.payload)` (see [Kernel and Ports](../core-concepts/kernel-and-ports.md#job-payloads-opt-in-at-wiring)).
 
 ---
 
@@ -153,9 +150,11 @@ To start a run promptly instead of at the next scheduled tick, call `runMaintena
 
 ### Exporting gauges with `onTick`
 
-`onTick` receives a copy of the counts `runMaintenanceTick()` returns (mutating it changes nothing the method returns), after the tick has finished and before the method returns them. A hook that throws or rejects is caught and logged, and the tick still returns its counts. The hook is awaited for at most `onTickTimeoutMs` (default `5000`, the same as `outboxFlushTimeoutMs`: both bound optional work the host awaits after its own commands finished, inside an invocation that has a time limit). When the bound passes, `runMaintenanceTick()` returns the counts, logs `[ServerlessHost] onTick hook did not settle within <n> ms; not waiting for it (it keeps running)` and leaves the hook running in the background, where the platform may cut it off when the invocation ends. `onTick` must be a function: anything else throws a `TypeError` from `createServerlessHost`. A hook that never settles therefore costs one bounded wait per tick and never withholds the counts. The bound covers a hook that yields: measured with a hook that never settles and `onTickTimeoutMs: 25`, `runMaintenanceTick()` returned after 28 ms. Synchronous code in the hook cannot be bounded: the timer fires only once it yields, so a body that computed for 60 ms delayed the return by 60 ms. `onTickTimeoutMs` must be a number from `1` to `2147483647` (the longest delay a timer honours, about 24.8 days); `Infinity`, `NaN`, zero or a negative number makes `createServerlessHost` throw a `RangeError`. Nothing switches the bound off: pass `2147483647` to wait for practically any hook. The same rule applies to every other option that reaches a timer: `outboxFlushTimeoutMs` and `jobHeartbeatIntervalMs` (and `runToCompletion`'s `jobHeartbeatIntervalMs`, checked before it creates the run). Dispatch [`engine.stats`](../core-concepts/kernel-and-ports.md#observing-the-engine) from it for queue depth and age. `metrics` below stands for your own metrics client; the engine depends on none.
+`onTick` receives a copy of the counts `runMaintenanceTick()` returns (mutating it changes nothing the method returns), after the tick has finished and before the method returns them. A hook that throws or rejects is caught and logged, and the tick still returns its counts. The hook is awaited for at most `onTickTimeoutMs` (default `5000`, the same as `outboxFlushTimeoutMs`: both bound optional work the host awaits after its own commands finished, inside an invocation that has a time limit). When the bound passes, `runMaintenanceTick()` returns the counts, logs `[ServerlessHost] onTick hook did not settle within <n> ms; not waiting for it (it keeps running)` and leaves the hook running in the background, where the platform may cut it off when the invocation ends. `onTick` must be a function: anything else throws a `TypeError` from `createServerlessHost`. A hook that never settles therefore costs one bounded wait per tick and never withholds the counts. The bound covers a hook that yields: measured with a hook that never settles and `onTickTimeoutMs: 25`, `runMaintenanceTick()` returned after 28 ms. Synchronous code in the hook cannot be bounded: the timer fires only once it yields, so a body that computed for 60 ms delayed the return by 60 ms. `onTickTimeoutMs` must be a number from `1` to `2147483647` (the longest delay a timer honours, about 24.8 days); `Infinity`, `NaN`, zero or a negative number makes `createServerlessHost` throw a `RangeError`. Nothing switches the bound off: pass `2147483647` to wait for practically any hook. The same rule applies to every other option that reaches a timer: `outboxFlushTimeoutMs` and `jobHeartbeatIntervalMs` (and `runToCompletion`'s `jobHeartbeatIntervalMs`, checked before it creates the run).
 
 If a timer option or `onTick` value cannot be formatted, the constructor still throws the validation error and describes the value as `Unprintable error`.
+
+Use the tick counts for local counters. [`engine.stats`](../core-concepts/kernel-and-ports.md#observing-the-engine) queries shared queue and persistence state. Schedule one gauge sampler per queue at a slower cadence than the maintenance ticks. Separate invocations can run on different machines, so a process-local throttle cannot coordinate them.
 
 ```typescript
 const host = createServerlessHost({
@@ -164,25 +163,25 @@ const host = createServerlessHost({
   workerId: "edge-worker-1",
   onTick: async (counts) => {
     metrics.increment("workflow_events_flushed", counts.eventsFlushed);
-
-    const stats = await kernel.dispatch({ type: "engine.stats" });
-    if (stats.jobs.available) {
-      metrics.gauge("workflow_jobs_pending", stats.jobs.byStatus.PENDING);
-      metrics.gauge("workflow_jobs_oldest_pending_age_ms", stats.jobs.oldestPendingAgeMs ?? 0);
-    }
-    if (stats.outbox.available) {
-      metrics.gauge("workflow_outbox_dead_lettered", stats.outbox.deadLettered);
-    }
   },
 });
+
+async function sampleQueueGauges() {
+  const stats = await kernel.dispatch({ type: "engine.stats" });
+  if (stats.jobs.available) {
+    metrics.gauge("workflow_jobs_pending", stats.jobs.byStatus.PENDING);
+    metrics.gauge("workflow_jobs_oldest_pending_age_ms", stats.jobs.oldestPendingAgeMs ?? 0);
+  }
+  if (stats.outbox.available) {
+    metrics.gauge("workflow_outbox_dead_lettered", stats.outbox.deadLettered);
+  }
+}
 ```
 
 ## Running a workflow inside a request: `runToCompletion`
 
-Running a workflow synchronously in one request handler is a real pattern,
-and until now every caller wrote the same drain loop by hand: create the run,
-claim it, dequeue and execute jobs until none remain. `runToCompletion` is
-that loop, once.
+`runToCompletion` creates and claims a run, then dequeues and executes
+jobs inside the request handler.
 
 ```typescript
 import { runToCompletion } from "@bratsos/workflow-engine-host-serverless";

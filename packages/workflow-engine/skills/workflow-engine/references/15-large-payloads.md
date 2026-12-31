@@ -1,19 +1,17 @@
 # Large Payloads and the Claim Check
 
-The workflow engine imposes no hard ceiling on payload sizes, allowing stages to exchange multi-megabyte objects without arbitrary size rejections. The trade-off is database footprint and replay latency: a very large value stored inline becomes a very large database row that must be deserialised in full on every stage replay. The claim-check pattern moves values exceeding a configurable soft threshold into the configured `BlobStore`, leaving a lightweight pointer reference inline in the database row. This reference covers how durable step results and job payloads use the claim check, how the threshold is configured, which tables remain inline, and how to handle push-based queue consumers.
+A claim check stores a large JSON value in the configured `BlobStore` and leaves a small reference in its database row. The threshold is configurable. Database, driver and queue limits still apply.
 
 ## What problem the claim check solves
 
-Workflows that process documents, parse bulk artifacts, or interact with large language models frequently produce multi-megabyte payloads. The engine deliberately enforces no payload ceiling: rejecting a payload at an arbitrary limit forces workflows to introduce bespoke storage plumbing into individual stage bodies.
+An inline 4 MiB step result adds 4 MiB of JSON whenever that result is fetched. Spilling keeps operational rows small. A replay that needs the value still pays to fetch and decode it. Use metadata reads for status checks and narrow step selection before resolving large results.
 
-However, having no ceiling means that storing payloads directly in operational database rows degrades performance over time. When a stage suspends and resumes, its execution re-runs, and durable step results are re-read from the step ledger on every replay. A 4 MiB extraction stored inline in `workflow_steps.result` requires reading and deserialising 4 MiB of JSON on every poll and every subsequent step transition.
+The engine stores stage outputs in the shared `BlobStore` and records `outputData._artifactKey` on the stage. Two other fields can spill.
 
-Stage outputs have always avoided this problem: stage outputs are written directly to the `BlobStore` upon stage completion, leaving only a storage key (`outputData._artifactKey`) on the stage record. Claim-check spilling generalises this mechanism to internal engine plumbing:
+- **Durable step results** (`workflow_steps.result`) spill automatically when a step ledger is configured.
+- **Job payloads** (`job_queue.payload`) carry configuration and optional transport data. For a queue with a message size limit, leave room for envelope fields and metadata when choosing the spill threshold.
 
-- **Durable step results** (`workflow_steps.result`): Step results can grow large on LLM calls or extraction steps. Because replays re-read every step row recorded by the stage, large inline results severely penalise stage replay.
-- **Job payloads** (`job_queue.payload`): Job payloads carry stage input and configuration. Real-world message queue transports enforce strict payload boundaries; for example, Cloudflare Queues enforces a 128 KiB ceiling, and Amazon SQS enforces 256 KiB. Spilling prevents oversized job payloads from failing message transport ingestion.
-
-The claim check is soft and transparent: values below the threshold remain inline, avoiding extra network round trips, while values above the threshold spill to the blob store. Reads automatically resolve the pointer back to the original value before returning it to the caller, requiring no manual fetch code in stage definitions.
+Values at or below the threshold stay inline. The step ledger and spilling job transport resolve references before returning values to the caller. Push consumers that bypass the transport must resolve the job payload themselves.
 
 ```typescript
 /** What is stored inline in place of a spilled value. */
@@ -42,6 +40,7 @@ export interface PayloadSpill {
   readonly thresholdBytes: number;
   pack(key: string, value: unknown): Promise<unknown>;
   unpack(value: unknown): Promise<unknown>;
+  getMany?(keys: readonly string[]): Promise<Map<string, unknown>>;
   deleteUnder(
     prefix: string,
     keep?: Iterable<string>,
@@ -53,7 +52,8 @@ export interface PayloadSpill {
 
 - `pack(key, value)` serialises `value` to JSON to compute its UTF-8 byte length. If `value` is `null`, `undefined`, not JSON-serialisable, already a `SpillRef`, or its serialised length does not exceed `thresholdBytes`, `pack` returns `value` untouched. If the byte length exceeds `thresholdBytes`, it writes `value` to `blobStore.put(key, value)` and returns a `SpillRef`.
 - `unpack(value)` checks `isSpillRef(value)`. If it is not a reference, it returns `value` untouched. If it is a `SpillRef`, it fetches the value via `blobStore.get(value.key)`. If `blobStore.get` throws or returns `null` or `undefined`, it throws `SpilledPayloadUnavailableError`.
-- `deleteUnder(prefix, keep)` lists keys under `prefix` using `blobStore.list(prefix)` and deletes all keys except those in `keep`. This partial retention is required when clearing a step ledger while preserving active external step keys.
+- `getMany(keys)` returns a map of exact keys found. Provide a batched `BlobStore.getMany` to avoid one lookup per listed result. Chunk large key sets to stay within driver bind limits and your memory budget. Scoped readers must use the same transaction and decoding policy for both read methods. Missing keys or a failed batch fall back to `unpack` for per-key diagnostics.
+- `deleteUnder(prefix, keep, keepUnder)` checks each listed key against the literal, case-sensitive prefix. It skips exact keys in `keep` and subtrees in `keepUnder`. A broad or case-insensitive listing must never authorize deleting a different stage’s blob.
 - `deleteKey(key)` (optional) deletes exactly one key. The step ledger decorator uses it to delete a blob nothing names any more; a hand-written `PayloadSpill` without it leaves those blobs to `deleteUnder`.
 
 ## Durable step results (automatic)
@@ -80,17 +80,14 @@ const stepLedger = config.stepLedger
 - `get`: Reads the record and resolves `record.result` if spilled.
 - `update`: Packs `patch.result` if present before calling the underlying ledger update, then resolves the returned record.
 - `compareAndSet`: Packs `patch.result` if present before executing the compare-and-set, then resolves the returned record. A compare-and-set that does not apply (and a `claim` that finds the row) deletes the blob it packed: nothing names it.
-- `list`: Resolves `record.result` across all returned records in parallel.
-- `update` / `compareAndSet` that applies a spilled result: deletes the exact per-write key the previous version of the row named (best-effort). A flat `<stepId>.json` key is never deleted this way, because a release before 1.0.0-alpha.21 writes the same key again.
+- `list` batches distinct spilled results when the store supports `getMany`. Results retain ledger order. `listStepRows` applies the step filter before fetching blobs.
+- A successful `update` or `compareAndSet` that stores a new spilled result retires the previous per-write key on a best-effort basis.
 - `clear`: Clears the stage ledger rows first, then calls `spill.deleteUnder` on `stepSpillPrefix(stageRecordId)` and `stepWriteSpillPrefix(stageRecordId)` to purge spilled blobs. Cleaning up rows before deleting blobs ensures that an intermediate failure leaves an orphaned blob rather than an orphaned reference pointing to missing storage.
 - `clearExcept`: Forwards directly to the underlying ledger if implemented, retaining blobs for any `keepStepIds` so that preserved rows remain readable on subsequent replays.
 
-Blob keys for durable steps are structured predictably:
-- Step prefix (rows written before 1.0.0-alpha.21): `workflow-v2/spill/steps/${encodeURIComponent(stageRecordId)}/`
-- Per-write prefix: `workflow-v2/spill/step-writes/${encodeURIComponent(stageRecordId)}/`, a sibling, so an older release's `clearExcept` (which deletes everything under the step prefix but the flat keys of the rows it keeps) never lists it
-- Step key: `${stepWriteSpillPrefix(stageRecordId)}${encodeURIComponent(stepId)}/${crypto.randomUUID()}.json`, a new key for every write, so the blob a committed row names is never written again (an execution that loses the row cannot change what the winner's record resolves to). Rows written before 1.0.0-alpha.21 name `${stepSpillPrefix(stageRecordId)}${encodeURIComponent(stepId)}.json` and are read through their reference as before; `clearExcept` keeps both forms for the rows it keeps, and `run.purge` deletes both prefixes. A row rewritten inline over a spilled result leaves that one blob until the stage's ledger is cleared or the run purged. An older release's `run.purge` and `run.redrive` from the start do not list the per-write prefix, so a run they purge or redrive leaves those blobs behind.
+Each new step write has a unique key under `workflow-v2/spill/step-writes/${encodeURIComponent(stageRecordId)}/${encodeURIComponent(stepId)}/`. A losing compare-and-set cannot overwrite the winning value. Cleanup also accounts for flat keys under `workflow-v2/spill/steps/${encodeURIComponent(stageRecordId)}/`. Replacing a spilled result inline may leave its previous blob until the ledger is cleared or the run purged.
 
-Because the kernel owns all reads and writes to `StepLedger`, `ctx.step.run(...)` transparently receives the original value on both initial execution and replay without developer intervention. Every step outcome write spills the same way — `run` and `waitFor` results, `ctx.step.ai.*` results and a map item's failed verdict — and every read resolves, including a replay answered from the ledger and a worker parked on another worker's outcome. Spilled blobs go with their rows: clearing a stage's ledger (a redrive, a fresh attempt of a terminally failed stage) deletes them, a partial `clearExcept` keeps the blobs of the rows it keeps, and `run.purge` deletes both spill prefixes of a run along with its stage outputs and artifacts. Measured on one stage with two large step results: 520,022 inline bytes before spilling, 224 after; a 300,036-byte job payload becomes a 79-byte queue row.
+Spilling reduces the bytes in the operational row. Replay still fetches the complete value when needed. Measure total bytes read and stored, including the blob table or object store. Keep large data out of repeated step outputs when a stable artifact key suffices.
 
 ## Job payloads (opt-in at wiring)
 
@@ -101,7 +98,6 @@ To enable job payload spilling, wrap your `JobTransport` in `createSpillingJobTr
 ```typescript
 import {
   createKernel,
-  createPayloadSpill,
   createPrismaBlobStore,
   createPrismaJobQueue,
   createSpillingJobTransport,
@@ -142,8 +138,8 @@ export interface SpillingJobTransportOptions extends PayloadSpillOptions {
 
 The decorator intercepts specific transport methods:
 - **Packs on**: `enqueueParallel(jobs)`. For each job whose `payload` is defined, it packs the payload under `workflow-v2/spill/jobs/${encodeURIComponent(job.workflowRunId)}/${encodeURIComponent(job.stageId)}.json`.
-- **Unpacks on**: `dequeue()` and `getJobsByWorkflowRun(workflowRunId)`. The wrapper resolves spilled payloads unless `getJobsByWorkflowRun` receives `{ includePayload: false }`, as it does when cancellation collects job IDs.
-- **Deletes on**: `deleteByRunAndStages(workflowRunId, stageIds)`. Calls the underlying transport method and removes spilled blobs under `jobSpillKey(workflowRunId, stageId)` for each designated stage.
+- **Reads.** `dequeue()` unpacks one job. `getJobsByWorkflowRun(runId, options)` batches distinct spilled payloads when possible. Pass `{ includePayload: false }` for metadata. Narrow by `jobId`, `stageId` or `statuses` and check returned rows because custom transports may ignore the filters.
+- **Deletion.** `deleteByRunAndStages` removes queue rows first. The decorator lists the relevant prefix once and deletes only exact keys for the selected stages.
 - **Forwarding arguments.** Forward the acknowledgement fence on `complete`, `suspend`, `fail`, `defer` and `touchJob`. Preserve the optional `jobIds` filter on `cancelByRun` so cancellation cannot affect a replacement job. Delegate `releaseStaleJobs` directly. Expose `expireRunawayJobs`, `expireExplicitDeadlines`, `adoptWorkerId` and `defer` only when the wrapped transport supports them.
 
 ### Spilling and per-group fairness
@@ -154,9 +150,7 @@ A queue with fairness on (`createPrismaJobQueue(prisma, { fairness: { maxConcurr
 
 The default soft threshold is defined by `DEFAULT_SPILL_THRESHOLD_BYTES = 65_536` (64 KiB).
 
-The rationale for 64 KiB is derived from the tightest downstream message envelope rather than database row considerations:
-1. **Downstream transport limits**: When using cloud queue services as transports, message bodies have strict caps. The tightest common ceiling is Cloudflare Queues at 128 KiB (Amazon SQS allows 256 KiB). A 64 KiB threshold ensures that a spilled reference plus transport metadata fits well within a 128 KiB envelope with headroom.
-2. **Well above where Postgres already helps**: Postgres moves a large field out of line into TOAST at roughly 2 KiB, so it is already handling the middle of the range on its own. 64 KiB is two orders of magnitude above that, which is what keeps an ordinary payload — a config object, a small extraction, a handful of ids — inline and free of a blob-store round trip. Everything that does spill was going to be read back in full on every replay, which is the cost the claim check removes.
+Tune this threshold using measured payload distributions, replay latency and message limits. Measure the complete serialized envelope, including transport metadata. Database compression and out-of-line storage can reduce row size, but selecting the entire JSON column still transfers its contents. A lower threshold trades smaller operational rows for more blob I/O.
 
 To tune or disable spilling, pass `spillThresholdBytes` to `createKernel` and `thresholdBytes` to `createSpillingJobTransport`:
 
@@ -173,7 +167,7 @@ const spillingTransport = createSpillingJobTransport(transport, {
 });
 ```
 
-To disable spilling entirely and keep all new payloads inline:
+To disable new step spills, configure the kernel threshold as follows.
 
 ```typescript
 const kernel = createKernel({
@@ -183,7 +177,7 @@ const kernel = createKernel({
 });
 ```
 
-Setting the threshold to `Number.POSITIVE_INFINITY` stops new values from spilling. Already-spilled values previously recorded in the database will continue to resolve normally during reads, because `unpack` always inspects `isSpillRef` regardless of the configured threshold.
+Set `thresholdBytes: Number.POSITIVE_INFINITY` separately on the job transport to stop new job spills. Keep both decorators and a shared store so existing references continue to resolve.
 
 ## What is not spilled and why
 
@@ -233,18 +227,13 @@ import { createPayloadSpill } from "@bratsos/workflow-engine";
 const spill = createPayloadSpill({ blobStore });
 
 export async function handleQueueMessage(msg: QueueMessage) {
-  const resolvedPayload = (await spill.unpack(msg.body.payload)) as Record<string, unknown>;
-
-  await host.handleJob({
-    jobId: msg.body.jobId,
-    workflowRunId: msg.body.workflowRunId,
-    workflowId: msg.body.workflowId,
-    stageId: msg.body.stageId,
-    attempt: msg.body.attempt,
-    maxAttempts: msg.body.maxAttempts,
-    payload: resolvedPayload,
+  const { startedAt, payload, ...job } = msg.body;
+  return host.handleJob({
+    ...job,
+    startedAt: startedAt == null ? undefined : new Date(startedAt),
+    payload: (await spill.unpack(payload)) as Record<string, unknown>,
   });
 }
 ```
 
-If the payload was not spilled, `spill.unpack` returns the payload object as-is without contacting the blob store.
+Inline values pass through `unpack` without a store read. Keep the job ID, attempt and lease stamp from the original claim. Forward the retry policy and lease settings. Use the [push retry contract](03-runtime-setup.md#handle-a-single-job) to acknowledge or retry the returned outcome.

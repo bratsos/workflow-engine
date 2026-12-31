@@ -6,27 +6,25 @@ Common issues, how the engine handles them, and how to debug.
 
 **Symptom:** Runs stay in `PENDING` status and never start.
 
-**Cause:** The orchestration tick isn't running, or `run.claimPending` is failing silently.
+Check both worker availability and whether any worker serves this workflow and version.
 
 **Check:**
 1. Is the host running? Check `host.getStats()` — `orchestrationTicks` should be incrementing.
 2. Is the workflow registered? With a registry built by `createWorkflowRegistry` (or an explicit host `serves` list), `run.claimPending` claims only runs pinned to a `(workflowId, version)` this build presents, and an unpinned run only when `serves` names its workflow — everything else stays `PENDING` for a host that has it. A hand-written `{ getWorkflow }` registry, or `serves: "all"`, adopts any run and marks one whose workflow it lacks `FAILED` with `WORKFLOW_NOT_FOUND`.
-3. Is the run pinned to a version nobody serves any more? `run.listVersions` reports it under `unservedHere`; `run.redrive` with `definitionVersion: "latest"` moves it onto the current build. See [13-definition-versioning.md](13-definition-versioning.md).
+3. `run.listVersions` reports `unservedHere` from one build’s perspective. Check other deployments before concluding that a version is stranded. Restore a worker serving the pinned version to resume an active run. `run.redrive` with `definitionVersion: "latest"` requires a terminal run. See [definition versioning](13-definition-versioning.md).
 4. Check logs for `run.claimPending error:` — each orchestration step logs errors independently.
 
 **Fix:** Ensure the host is started and all workflows are registered before runs are created.
 
-## `42703` on Every Claim After Upgrading
+## `42703` when claiming runs
 
 **Symptom:** the host cannot claim a single run; every `run.claimPending` fails with a raw Postgres `42703` (undefined column) naming `definitionVersion`, or a `workflow_definitions` relation error.
 
-**Why:** the generated Prisma client carries the definition-versioning models (`prisma generate` ran) but the database has not been migrated yet — a first migration, or a rolling deploy that ships code ahead of schema. The Prisma adapter now confirms the client's answer against the database once, lazily, with a catalogue read that returns "absent" instead of raising, so this should only appear on an adapter or wrapper the structural check cannot see through.
-
-**Fix:** apply the migration (`migrations/migrate-0.13-to-1.0.md`), or set `createPrismaWorkflowPersistence(prisma, { definitionVersioning: false })` for a client whose schema carries the models against a database deliberately left unmigrated (`true` forces it on for a proxy the detection cannot inspect). Runs created before the migration carry a `null` version and stay claimable by any host whose registry holds their workflow.
+Check that your generated client, active database schema and configured search path agree. Prisma detects definition support lazily through catalog reads and shares the answer with its transaction adapters. An explicit `definitionVersioning: true` bypasses detection. Use `false` only if you intend to disable pinning. Recreate the adapter after changing schema capabilities. See [definition versioning](13-definition-versioning.md).
 
 ## `PrismaClient is not assignable to EnginePrismaClient`
 
-A wall of these at `createPrismaWorkflowPersistence` / `createPrismaJobQueue` / `createPrismaStepLedger` means one of the delegates the adapters require is missing from your generated client: `workflowRun`, `workflowStage`, `workflowStep`, `workflowLog`, `workflowArtifact`, `workflowAnnotation`, `outboxEvent`, `idempotencyKey`, `jobQueue`, `aICall`. After an upgrade to 1.0 it is almost always `WorkflowStep`. Add the model from `prisma/schema.prisma`, run `prisma generate`, and the error goes away. On Prisma 8 there is no generated client to be incomplete: `fromPrisma8(db)` throws `the contract has no model for the engine table "..."` instead, naming the missing table. Restore it from the contract for your Prisma version and target, then run `prisma contract emit`. PostgreSQL expects `TimestampString(3)` and native status enums. SQLite uses `DateTime` and text statuses. See [05-persistence-setup.md](05-persistence-setup.md).
+A wall of these at `createPrismaWorkflowPersistence` / `createPrismaJobQueue` / `createPrismaStepLedger` means one of the delegates the adapters require is missing from your generated client: `workflowRun`, `workflowStage`, `workflowStep`, `workflowLog`, `workflowArtifact`, `workflowAnnotation`, `outboxEvent`, `idempotencyKey`, `jobQueue`, `aICall`. Check the missing model against the [reference schema](05-persistence-setup.md) and regenerate the Prisma 6 or 7 client. On Prisma 8 there is no generated client to be incomplete: `fromPrisma8(db)` throws `the contract has no model for the engine table "..."` instead, naming the missing table. Restore it from the contract for your Prisma version and target, then run `prisma contract emit`. PostgreSQL expects `TimestampString(3)` and native status enums. SQLite uses `DateTime` and text statuses. See [05-persistence-setup.md](05-persistence-setup.md).
 
 ## Runs Stuck in RUNNING
 
@@ -41,9 +39,10 @@ A wall of these at `createPrismaWorkflowPersistence` / `createPrismaJobQueue` / 
 
 **Manual investigation:**
 ```typescript
-const run = await persistence.getRun(runId);
+const status = await persistence.getRunStatus(runId);
+if (status === null) throw new Error(`Unknown run ${runId}`);
 const stages = await persistence.getStagesByRun(runId);
-console.log(run.status, stages.map(s => ({ id: s.stageId, status: s.status, updatedAt: s.updatedAt })));
+console.log(status, stages.map(s => ({ id: s.stageId, status: s.status, updatedAt: s.updatedAt })));
 ```
 
 If all stages in a group are `COMPLETED` but no next group was created, dispatch `run.transition` manually:
@@ -53,13 +52,7 @@ await kernel.dispatch({ type: "run.transition", workflowRunId: runId });
 
 ## P2002 Unique Constraint Errors
 
-**Symptom:** Logs show `P2002` errors from stage creation, or `run.claimPending skipped (P2002)` warnings.
-
-**What it was:** Stage records have a unique constraint on `(workflowRunId, stageId)`. If orphaned stage records existed from a previous partial operation, `createStage` would throw. The transaction would roll back, the run would stay `PENDING`, and the next tick would hit the same error — forever.
-
-**How it's fixed:** Both `run.claimPending` and `run.transition` now use `upsertStage` instead of `createStage`. Existing records are preserved (not overwritten), and only `PENDING` stages get jobs enqueued. This makes the operation fully idempotent.
-
-**If you still see P2002 errors:** They should only come from other parts of the system (e.g., idempotency key conflicts, which are expected and handled). Check the error's `meta.target` field to see which constraint was violated.
+Identify the failing constraint before retrying. Stage preparation keeps the unique `(workflowRunId, stageId)` pair, preserves existing records and queues only `PENDING` stages. A custom persistence adapter should implement `upsertStage` atomically and return the actual row. If it provides `insertPendingStages`, return only the IDs inserted so the kernel can check the remaining records. Verify that generated selectors match the database. A PostgreSQL transaction that encounters a unique violation may already be aborted.
 
 ## DefinitionRegistrationRetryableError During Registration
 
@@ -73,20 +66,15 @@ await kernel.dispatch({ type: "run.transition", workflowRunId: runId });
 
 **Symptom:** Logs show `P2028` during `stage.pollSuspended`, with a message that contains `A query cannot be executed on an expired transaction` (Prisma 6 and 7: a `PrismaClientKnownRequestError` with `meta`; Prisma 6 puts `Transaction already closed:` in front of that text). On Prisma 8 the code is the same but the error is a plain `Error` with no `meta`, raised by `fromPrisma8`, and the message is `Transaction already closed: the 1000ms timeout passed.` (with your timeout), so search the logs for the code, not the text. Suspended stages never transition to `COMPLETED` even when the batch provider reports completion.
 
-**What it was:** `checkCompletion()` was running inside the kernel's global Prisma interactive transaction. Batch provider API calls (Google Batch, OpenAI Batch, etc.) that took longer than the default 5s timeout would expire the transaction, and the subsequent `updateStage()` call would fail.
-
-**How it's fixed:** `stage.pollSuspended` now manages its own per-stage transactions (same pattern as `job.execute`). `checkCompletion()` runs outside any transaction, and only the DB state update + outbox writes are wrapped in a short transaction afterward. A poll whose stage row moved on while `checkCompletion()` or the replay ran (a `job.execute`, a cancel, a redrive or another poller wrote it) commits nothing: every stage write it makes is fenced on the version it claimed, it is not counted as resumed or failed, and it reads the row once before its first write. A failed read does not fail the stage; the fence decides. A poller that cannot serve the workflow fences its FAILED write the same way. Output and artifacts go to keys of the poll's own, which only its committed write points `outputData` at, so a superseded poll never changes the winner's bytes, and its keys are deleted again. Limits, all also on main: what user code writes itself (`ctx.storage`, `ctx.log`, step rows) is not undone; a durable replay's retry reopens failed step rows from a ledger read after its commit, and an expired wait is marked through the ledger before the replay runs; a poll that completes or fails the stage before the host acknowledged the job's suspension leaves that job row SUSPENDED; output a failed publication already wrote stays until `run.purge` removes it.
+`stage.pollSuspended` claims each stage, calls `checkCompletion()` outside the transaction and persists the result with its outbox events in a short transaction. Check for an outer transaction enclosing the whole tick, slow queries, lock waits and a custom port reading through a second connection during the write. Keep provider calls outside database transactions. Inspect the [query plans](17-database-performance.md) before increasing timeouts.
 
 ## Ghost Jobs
 
-**Symptom:** Jobs execute against runs that aren't `RUNNING`, or stages get upserted to `RUNNING` for runs that should be `FAILED`/`CANCELLED`.
+Check `ghostReason` on the `job.execute` result and the job’s attempt and `startedAt` stamp. The kernel and hosts handle races as follows.
 
-**What it was:** If the kernel transaction rolled back after `jobTransport.enqueueParallel` committed (separate transaction), ghost jobs would exist in the queue pointing to runs/stages that were rolled back.
-
-**How it's fixed (three layers):**
 1. **Authoritative cancellation:** `run.cancel` marks the run and its open stages `CANCELLED` (each stage write is fenced on the version it read, so a stage another execution completed first stays `COMPLETED`), then, after that commits, checks the run generation after collecting job IDs and calls `jobTransport.cancelByRun(workflowRunId, jobIds)`. A redrive creates fresh IDs, so the earlier cancellation leaves those jobs alone. A worker that dequeues one of the jobs between the commit and the purge finds the run `CANCELLED` and discards the job as an orphan (it ends `FAILED`, not `CANCELLED`). It then also cancels the provider batches the run created, each reported in `RunCancelResult.batches` (`cancelled`, `already-terminal`, `unsupported`, `unavailable`, `failed`, `unrecorded`, `unverified`, `held`; a batch that may still be running is a WARN log on the run), bounded to 60 seconds (`batchCancelTimeouts`). Repeating `run.cancel` on the `CANCELLED` run (it answers `cancelled: false`) retries every provider cancel that did not take effect, and also finishes a sweep that died part way, once its hold has ended: until then the step is reported as `held` with `heldUntil`, and the WARN says to repeat after that time (a `run.redrive` reports it the same way in `RunRedriveResult.batches`) (the fence the dead sweep left on the submit row records the status to restore, and `cancelIntent` the batches a request may have left for; a redriven step completes those cancels before it goes on); run it where the provider credentials are, or set `services.batchModels`. One window remains: a `run.redrive` that commits after the sweep's last check of the run and before its provider call lands cannot be stopped (the check and the call are not atomic); the cancel then reaches the old batch of the redriven run, the run replaces that batch (a fresh submit, never a wait on the cancelled one), and the cancelled batch's cost is not recovered.
 2. **Kernel guard:** `job.execute` checks `workflowRun.status === "RUNNING"` both before AND after stage execution. A job whose run is not RUNNING comes back with `outcome: "failed"` and a typed `ghost: true` flag, plus `ghostReason` saying which kind it is. When a stage body ran in this process and the run is `CANCELLED` (the failure commit after the body threw, the re-check before a suspension, the suspension and completion commits), the guard also cancels the run's provider batches: a body whose abort signal had not fired yet can create one after `run.cancel` read the ledger. `stage.pollSuspended` does the same when a replay finds its stage cancelled under it or its claim finds the run `CANCELLED`. A `FAILED` run is not swept.
-3. **Host handling by reason:** both hosts read `ghostReason` (never the message text). `"orphan"` -- the run is `CANCELLED`/`COMPLETED`/`FAILED` -- is failed terminally, since a retry can only fail again. `"race"` -- the run is still `PENDING` -- is re-delivered while the job's attempt budget lasts; see below.
+3. **Host handling by reason:** both hosts read `ghostReason` (never the message text). `"orphan"` -- the run is `CANCELLED`/`COMPLETED`/`FAILED` -- is failed terminally, since a retry can only fail again. `"race"` -- the run is still `PENDING` -- is re-delivered while the job's attempt budget lasts.
 
 **A third reason: `"version"`.** With definition versioning on, a job can
 reach a build that does not serve the run's pinned definition version. That is
@@ -97,31 +85,17 @@ stays `RUNNING`. A transport with `defer` refunds the attempt. Otherwise
 the fallback retry consumes an attempt. Check `run.listVersions` on the
 worker that should serve the version. If the version is served and the same
 attempt keeps deferring, verify that custom persistence honors `canReplay`
-for version refusals cached by older hosts. For a terminal run, a redrive
+for cached version refusals. For a terminal run, a redrive
 with `definitionVersion: "latest"` moves it to the current definition. See
 [13-definition-versioning.md](13-definition-versioning.md).
 
-## Runs Wedge `RUNNING` With No Job (Short Job Poll)
+## A `RUNNING` run has a pending stage with no job
 
-**Symptom:** with a small `jobPollIntervalMs` (a caller chasing near-synchronous behaviour), a large share of freshly created runs sit `RUNNING` forever with no queued job, a `job_queue` row `FAILED` with "ghost job discarded", and nothing moves until `run.reapStuck` kills the run minutes later. Invisible at the 1000 ms default, and worse the shorter the poll gets.
-
-**What it was:** `run.claimPending` enqueued the claimed run's first-stage job *inside* the claim transaction. The job transport is a separate connection that takes no part in that transaction, so the job row was visible to every other connection while the run it named was still `PENDING`. A job loop polling faster than the claim committed dequeued it, the kernel's ghost guard discarded it as an orphan, and nothing ever re-enqueued it.
-
-**How it's fixed (two layers, either sufficient):**
-1. **Enqueue after commit:** `run.claimPending` defers the enqueue to the kernel's post-commit step, like `run.transition` and `run.rerunFrom` already did. The run is committed `RUNNING` before its job exists, so the window is gone. `claimed[].jobIds` still carries the enqueued ids.
-2. **A racing job is re-delivered, not discarded:** `job.execute` reports a still-`PENDING` run as `ghostReason: "race"` and the hosts re-enqueue the job (through `fail(jobId, error, true)`, so the transport's usual backoff applies) instead of throwing it away. A terminal run stays `ghostReason: "orphan"` and is still failed terminally.
-
-`run.reapStuck`'s PENDING-stage-without-job sweep remains the backstop for a job lost after the commit (a transport error, a process death); the enqueue is idempotent on `(workflowRunId, stageId)`, so the sweep cannot double-queue.
+`run.claimPending`, `run.transition` and `run.redrive` enqueue only after the run transaction commits. A brief gap is expected. If it persists, check for a transport failure or worker exit during enqueue. Keep the queue replacement atomic on `(workflowRunId, stageId)`. `run.reapStuck` re-enqueues pending stages with missing jobs after the inactivity threshold. Shortening `jobPollIntervalMs` increases idle reads and cannot recover a missing row.
 
 ## Crash Recovery Never Happens (Non-UTC Postgres Session)
 
-**Symptom:** a killed worker's job stays `RUNNING` forever. `lease.reapStale` / `releaseStaleJobs` report 0 released no matter how long you wait, `job_queue.lockedAt` reads hours ahead of `createdAt` on the same row, and a `touchJob` heartbeat appears to move the lease *backwards*. Only on a database or session whose `TimeZone` is not UTC.
-
-**What it was:** the raw `FOR UPDATE SKIP LOCKED` statements bound a JS `Date`, which Prisma sends as a `timestamptz`. Assigning that to the naive `timestamp` columns the schema declares -- or comparing the two -- converts it through the *session's* timezone, while everything Prisma's model API writes to the same columns is UTC. On `Europe/Zurich` every raw-written timestamp landed two hours in the future, so a lease could never look stale. (`NOW()` is wrong the same way.)
-
-**How it's fixed:** the raw lease and run-claim statements convert bound timestamps explicitly with `$n::timestamptz AT TIME ZONE 'UTC'`. Outbox publication uses a Prisma date write after sink acceptance. These values match the other Prisma timestamp columns on any session timezone. The Postgres conformance suite tests a session pinned to `Pacific/Kiritimati`.
-
-**Check your own schema:** the engine's timestamp columns must stay plain Prisma `DateTime` (naive `timestamp`), as the shipped `prisma/schema.prisma` declares them. Mapping them to `@db.Timestamptz` re-introduces the skew in the opposite direction.
+Compare `lockedAt`, `leaseExpiresAt` and `absoluteExpiresAt` to `now() AT TIME ZONE 'UTC'`. Check for a live heartbeat first. The Prisma queue uses the PostgreSQL clock for lease stamps and sweeps. Run claims use the injected clock converted to UTC. Preserve the reference schema’s plain `DateTime` (`timestamp`) columns. When writing custom SQL, convert bound instants with `$n::timestamptz AT TIME ZONE 'UTC'` so a non-UTC session cannot shift a stored deadline.
 
 ## A Job Was Requeued Or Failed With `LEASE_HEARTBEAT_LOST` / `LEASE_ABSOLUTE_CAP`
 
@@ -174,13 +148,9 @@ A `step.outcome-conflict` annotation (see [10-annotations.md](10-annotations.md)
 
 **The dial:** `StepRunOptions.lease`, default **five minutes**. Set it per step to the longest you expect that body to take plus headroom — `ctx.step.run("submit", fn, { lease: "30s" })` recovers in about 30 s. Keep it generous for a step that legitimately runs for minutes; a lease shorter than the body means a replay re-runs work that was still in flight. See 12-durable-steps.md, "Leases, retries and deadlines".
 
-## One Bad Run Blocks Everything
+## Repeated claim failures
 
-**Symptom (old):** A single run with corrupt state would cause `run.claimPending` to throw, which blocked the entire orchestration tick — including outbox flush, stale lease reaping, and suspended stage polling.
-
-**How it's fixed (two layers):**
-1. **Per-run isolation:** The claim loop catches errors per-run and marks that run `FAILED` with code `CLAIM_FAILED`. Processing continues to the next run.
-2. **Per-step isolation:** Each orchestration step (claim, poll, reap, flush, reap stuck) runs in its own try/catch. If claiming fails entirely, the outbox still flushes.
+When preparation of a claimed run fails, the kernel tries to record `CLAIM_FAILED` and continue. A transaction-wide database error can roll back the whole group. Inspect the underlying error and the [claim query](13-definition-versioning.md#claiming-query-mechanism). Each maintenance step has its own error boundary, so an error claiming runs still allows outbox flushes and lease recovery.
 
 ## Orchestration Tick Steps
 
@@ -198,11 +168,11 @@ The orchestration tick runs these steps in order, each independently:
 **Node host:** Runs automatically on `orchestrationIntervalMs` (default: 10s). A firing that lands while the previous tick is still running is skipped, not queued; `getStats().orchestrationTicks` counts only ticks that ran.
 **Serverless host:** Must be triggered externally via `host.runMaintenanceTick()`.
 
-Several processes may tick against the same database: `stage.pollSuspended` claims each suspended stage (a version-guarded bump of `nextPollAt`) before polling or replaying it, so a stage body runs once per poll across processes. A suspended stage whose `nextPollAt` sits up to 60s (or one `pollInterval`) in the future while nothing is polling it was claimed by a process that died mid-replay; it is picked up again when that lease elapses. See "Suspended-Stage Claims" in [08-common-patterns.md](08-common-patterns.md).
+On PostgreSQL, several processes may tick against the same database. On SQLite, use one process per file. `stage.pollSuspended` claims each suspended stage (a version-guarded bump of `nextPollAt`) before polling or replaying it, so a stage body runs once per poll across processes. A suspended stage whose `nextPollAt` sits up to 60s (or one `pollInterval`) in the future while nothing is polling it was claimed by a process that died mid-replay; it is picked up again when that lease elapses. See "Suspended-Stage Claims" in [08-common-patterns.md](08-common-patterns.md).
 
 ## Run Retention
 
-Nothing in the engine deletes a run on its own: `COMPLETED`, `FAILED` and `CANCELLED` rows accumulate, with their stages, logs, artifacts, annotations, `workflow_steps` ledger rows, job rows and blobs, until something removes them. Two supported ways to do that:
+Nothing in the engine deletes a run on its own: `COMPLETED`, `FAILED` and `CANCELLED` rows accumulate, with their stages, logs, artifacts, annotations, `workflow_steps` ledger rows, job rows and blobs, until something removes them. Choose an age policy for routine retention or use targeted erasure for specific runs.
 
 **`run.purge` (kernel command).** Deletes terminal runs that finished at or before a cutoff, bounded per call:
 
@@ -215,7 +185,11 @@ const { purged, workflowRunIds } = await kernel.dispatch({
 });
 ```
 
-A run is eligible when its `status` is in `statuses` and its `completedAt` (or `updatedAt`, for a terminal run with no `completedAt`) is at or before `olderThan`; oldest first. Selection commits before cleanup starts. For each run the kernel clears the `StepLedger` for every stage record through the port (the port is pluggable, so the reference schema's cascade is not relied on), deletes the run's job rows through the `JobTransport`, and deletes its blobs under the engine's own key prefixes (`workflow-v2/<workflowType>/<runId>/`, `workflow-v2/spill/jobs/<runId>/`, `workflow-v2/spill/steps/<stageRecordId>/`). Only after all cleanup succeeds does it delete the run through `PersistenceCore.deleteRun` (stages, logs, artifacts and annotations go with it). A run redriven during the sweep is kept, and the result names only the runs deleted. Cleanup already done is not undone, so what follows depends on when the redrive lands: before cleanup starts, nothing is touched; after the ledger is cleared, completed steps can run again; after the job rows or blobs are gone, the stage output is missing and the run ends `FAILED` through `run.reapStuck`. This window is also on main: nothing holds off a redrive, a rerun or a signal while the sweep runs. The sweep cleans the stage records the run has when it re-reads it, not the ones selection saw. After the run is deleted it repeats its cleanup once, and a delayed enqueue or a signal that lands later removes what it wrote. Both are best effort: if that repeat or the writer's own check fails, the late data stays and no later purge can select the deleted run (also on main, which has neither). If the step ledger cannot list a record's rows, that record's signal wake keys stay behind (also on main). These writes use the ports outside the selection transaction. If cleanup or the final delete fails, dispatch rejects and that run and any unattempted runs remain discoverable by the next purge, including after a process exit. Cleanup can be partial, so custom ports must tolerate repeated cleanup. It emits no events. Loop until `purged` is `0` to drain a backlog; `ai_calls` rows are accounting and are left alone, and so are the run's `outbox_events` when using the age selector.
+Age retention is off by default. Both hosts accept `retention: { olderThanMs, statuses?, limit? }`. Each tick selects the oldest eligible terminal runs first, up to 100 by default. A run becomes eligible when `completedAt` (or `updatedAt` when completion time is missing) is at or before the cutoff. The default statuses are `COMPLETED`, `FAILED` and `CANCELLED`.
+
+Selection commits before cleanup. The engine rechecks the run, releases signal wake keys, clears its ledger, removes jobs and deletes run and spill blobs, including per-write step blobs. The final conditional delete removes the run, stages, logs, artifacts and annotations. No lifecycle event is emitted. Use `engine.prune` to manage AI history and prune eligible published events while their terminal parent still exists.
+
+Avoid redriving a run during purge. The final check preserves a reopened run, but cleanup already completed cannot be undone. Missing ledger rows can cause steps to repeat, and missing blobs can prevent recovery. A cleanup failure before deletion leaves the run discoverable for retry, so custom ports must tolerate repeated calls. Cleanup of late writes after deletion is best effort. A custom ledger that cannot list signals can leave wake keys behind.
 
 **Targeted erasure.** Dispatch `{ type: "run.purge", workflowRunIds: ["run-1"] }`
 or `{ type: "run.purge", tenantId: "tenant-a", limit: 100 }`. The kernel requires
@@ -239,23 +213,7 @@ createServerlessHost({ ..., retention: { olderThanMs: 30 * 24 * 60 * 60 * 1000 }
 // The tick result / MaintenanceTickCounts gains `purged`.
 ```
 
-**Deleting by hand.** With the reference schema, one statement per run does the same job for the rows — the cascades from `workflow_runs` take `workflow_stages`, `workflow_logs`, `workflow_artifacts` and `workflow_annotations`, and `workflow_stages` takes `workflow_steps` **only once the `workflow_steps_stageRecordId_fkey` foreign key exists** (in the package schema from the release that added `run.purge`; a table created from an earlier 1.0 alpha needs the `ADD CONSTRAINT` in `migrations/migrate-0.13-to-1.0.md`). `job_queue` has no foreign key to the run, so delete it explicitly; blobs in the `BlobStore` are outside the database:
-
-```sql
--- Terminal runs that finished 30+ days ago
-WITH doomed AS (
-  SELECT "id" FROM "workflow_runs"
-  WHERE "status" IN ('COMPLETED', 'FAILED', 'CANCELLED')
-    AND COALESCE("completedAt", "updatedAt") <= now() - interval '30 days'
-  LIMIT 1000
-),
-jobs AS (
-  DELETE FROM "job_queue" WHERE "workflowRunId" IN (SELECT "id" FROM doomed)
-)
-DELETE FROM "workflow_runs" WHERE "id" IN (SELECT "id" FROM doomed);
-```
-
-Run it in batches (the `LIMIT`) and drop the run's blob prefixes above from your object store afterwards. Without the foreign key on `workflow_steps`, add `DELETE FROM "workflow_steps" WHERE "stageRecordId" IN (SELECT "id" FROM "workflow_stages" WHERE "workflowRunId" IN (SELECT "id" FROM doomed))` before the run delete, or the ledger rows are orphaned.
+**Avoid manual parent deletes.** Use bounded `run.purge` so the engine can recheck eligibility against redrive, respect writer leases, and clean jobs, ledgers and blobs while their keys are still discoverable. Verify the step foreign key cascades. Prune eligible outbox rows while their terminal parents exist. See [Database performance](17-database-performance.md) for sizing and indexes.
 
 ## Error Codes Reference
 

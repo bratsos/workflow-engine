@@ -67,7 +67,7 @@ You can tune the host's polling frequency, lease times, and execution limits:
 | **`outboxFlushTimeoutMs`** | `number` | `5000` | Maximum time a maintenance tick waits for the sink. An in-flight emit can continue after the timeout. |
 | **`retention`** | `{ olderThanMs, statuses?, limit? }` | off | Delete terminal runs older than `olderThanMs` (with their stages, logs, artifacts, annotations, step ledger, job rows and blobs) through `run.purge` at the end of every tick. Nothing is deleted unless set. See [Run Retention](../troubleshooting/overview.md#run-retention). |
 | **`onTick`** | `(counts: MaintenanceTickCounts) => void \| Promise<void>` | none | Called after every orchestration tick with a copy of the counts that tick computed. Must be a function: anything else throws a `TypeError` from `createNodeHost`. It runs outside the tick, so ticks never wait for what it awaits (its synchronous code runs on the host's thread): at most one call is in flight, and a tick that finds the previous call still running skips the hook and logs one warning at the first skip. A hook that throws or rejects is caught and logged. A hook must not await `host.stop()`. See [Exporting gauges with `onTick`](#exporting-gauges-with-ontick). |
-| **`serves`** | `ServedDefinition[] \| "all"` | derived from the registry | Which definition versions this host may claim, poll and dequeue. Left unset, the kernel derives it from the registry, which is what makes a rolling deploy safe. `"all"` turns version filtering off entirely — the pre-1.0 behaviour. See [Definition versioning](../core-concepts/definition-versioning.md). |
+| **`serves`** | `ServedDefinition[] \| "all"` | derived from the registry | Which definition versions this host may claim, poll and dequeue. Left unset, the kernel derives it from the registry, which is what makes a rolling deploy safe. `"all"` turns version filtering off entirely. See [Definition versioning](../core-concepts/definition-versioning.md). |
 | **`shutdownTimeoutMs`** | `number` | `10000` (10s) | Upper bound on `stop()`: how long to wait for the in-flight orchestration tick and `onTick` call, then for the in-flight job to finish, and separately for the final outbox flush. |
 | **`flushOutboxOnStop`** | `boolean` | `true` | Attempt a final `outbox.flush` in `stop()`; events not delivered before the timeout remain available to a later flush. |
 
@@ -262,15 +262,22 @@ Replay them with the `plugin.replayDLQ` command once the sink is back.
 
 ### Exporting gauges with `onTick`
 
-`onTick` receives a copy of the counts of the tick that just ran (mutating it changes nothing else; `claimed`, `suspendedChecked`, `staleReleased`, `staleExpired`, `eventsFlushed`, `stuckReaped`, `purged`, `eventsFailed`, `eventsDeadLettered`, `eventSinkStatus` and, when the sink is degraded, `eventSinkError`). Dispatch [`engine.stats`](../core-concepts/kernel-and-ports.md#observing-the-engine) from it for queue depth and age. `metrics` below stands for your own metrics client; the engine depends on none.
+`onTick` receives a copy of the counts of the tick that just ran (mutating it changes nothing else; `claimed`, `suspendedChecked`, `staleReleased`, `staleExpired`, `eventsFlushed`, `stuckReaped`, `purged`, `eventsFailed`, `eventsDeadLettered`, `eventSinkStatus` and, when the sink is degraded, `eventSinkError`).
+
+Use the tick counts for local counters. [`engine.stats`](../core-concepts/kernel-and-ports.md#observing-the-engine) queries shared queue and persistence state. Sample those gauges on one designated observer per queue. The example runs on that observer and limits sampling to once every 30 seconds.
 
 ```typescript
+let nextGaugeSample = 0;
 const host = createNodeHost({
   kernel,
   jobTransport,
   workerId: "worker-prod-1",
   onTick: async (counts) => {
     metrics.increment("workflow_events_flushed", counts.eventsFlushed);
+
+    const now = Date.now();
+    if (now < nextGaugeSample) return;
+    nextGaugeSample = now + 30_000;
 
     const stats = await kernel.dispatch({ type: "engine.stats" });
     if (stats.jobs.available) {
@@ -303,7 +310,7 @@ Reach for `runAndWait` when the calling code needs a run's result inline -- a CL
 
 1. Dispatches `command` via `kernel.dispatch()` to create the run.
 2. Checks `host.getStats().isRunning`. If the host isn't already running, `runAndWait` starts it.
-3. Polls `persistence.getRun()` and `persistence.getStagesByRun()` every `pollIntervalMs`, calling `onStageChange` whenever the stage-status snapshot actually changes.
+3. Polls `persistence.getRunStatus()` every `pollIntervalMs` when available and fetches the full run to confirm a terminal status. Adapters without the status projection use `getRun()` on each poll. The helper loads stages for the final result and, if `onStageChange` is set, on each poll. It calls the hook only when the stage-status snapshot changes.
 4. Returns once the run reaches a terminal status: `COMPLETED`, `FAILED`, or `CANCELLED`.
 5. Stops the host again in a `finally` block -- but only if this call was the one that started it. A host that was already running before `runAndWait` was called is left running afterward.
 6. Supports cooperative cancellation through `signal`: an aborted signal throws `Error("runAndWait aborted")`, both at the start of each poll iteration and while sleeping between polls.
@@ -313,11 +320,11 @@ Reach for `runAndWait` when the calling code needs a run's result inline -- a CL
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | **`kernel`** | `Kernel` | *Required* | The command kernel instance to dispatch `command` to. |
-| **`persistence`** | `RunAndWaitPersistence` | *Required* | A minimal structural subset of `WorkflowPersistence` -- just `getRun` and `getStagesByRun` -- used to poll run and stage status. |
+| **`persistence`** | `RunAndWaitPersistence` | *Required* | Provide `getRun` and `getStagesByRun`. Implement `getRunStatus` to avoid reading the entire active run on each poll. |
 | **`host`** | `NodeHost` | *Required* | The host to start (if it isn't already running) and poll against while the run executes. |
 | **`command`** | `RunCreateCommand` | *Required* | The `run.create` command to dispatch. |
-| **`pollIntervalMs`** | `number` | `3000` (3s) | How often to re-check run and stage status. |
-| **`onStageChange`** | `(stages: StageStatus[]) => void` | *Optional* | Called whenever the stage-status snapshot changes during polling. |
+| **`pollIntervalMs`** | `number` | `3000` (3s) | How often to poll for completion. |
+| **`onStageChange`** | `(stages: StageStatus[]) => void` | *Optional* | Enables stage reads on each poll and receives changed snapshots. |
 | **`signal`** | `AbortSignal` | *Optional* | Cooperatively aborts the wait; throws `Error("runAndWait aborted")`. |
 
 ### Result Shape

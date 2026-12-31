@@ -184,7 +184,7 @@ and text policy to the rows it builds, including a helper given
 `ctx.aiLogger`. The stage logger sets the run ID on every row and fills only
 the run's tenant and labels a row lacks, under the row's own. Direct
 `ctx.aiLogger.logCall` and `logBatchResults` writes are stored as given, with
-those run fields, as in earlier releases.
+those run fields.
 A full-text TTL sets `textExpiresAt` on the row so
 `engine.prune({ aiCallText: { now } })` can clear it when due. Trace output
 requires `WORKFLOW_ENGINE_TRACE_TEXT=1` in addition to
@@ -204,8 +204,7 @@ Text capture controls the AI call row and trace output only. Under
 `store: "none"` or a TTL, a row's `metadata.error` is stored as
 `AI call failed` on every row a helper with that policy builds; a TTL row never stores the message, because text expiry does not clear
 metadata. A provider error message can contain text the provider echoed from
-the request. Outside the row, provider errors are stored and passed on as in
-earlier releases: values thrown to callers and the SDK, stage and step error
+the request. Provider errors can still appear in exceptions returned to callers and the SDK, stage and step error
 columns, events, outbox payloads, workflow logs and console reads. The
 engine's own console lines print provider error text only with both trace
 flags. Provider warnings reach the SDK, step callbacks and `rawResult`
@@ -231,13 +230,13 @@ read, batch `getResults()` and `recordResults()`, and writes in progress.
 An error part or a consumer that stops reading does not end a stream
 request. A helper write the database refuses reaches `onLogError`.
 `ctx.aiLogger.flush(options)` returns the configured logger's own
-`flush` result, as in earlier releases, once the run's write fence has
+`flush` result once the run's write fence has
 handed on the direct writes it holds (waiting within the same bound), plus
 the direct writes the fence still holds or refused. With a logger that has
 no `flush`, it returns counts for the direct writes made through
 `ctx.aiLogger`; `ctx.ai.flush()` covers the stage helper's own. A
 caller that awaits a `ctx.aiLogger` write gets a rejection with a safe
-message; an ignored one is handled, and the Prisma logger logs a warning. `getResults` records a batch before it returns, as before, and
+message; an ignored one is handled, and the Prisma logger logs a warning. `getResults` records a batch before it returns and
 rejects if that write fails; `recordResults` retries it.
 
 Stage helpers do not wait for their accounting writes, so stage outcomes,
@@ -281,9 +280,9 @@ const result = await ai.generateText(
   {
     temperature: 0.7,   // 0-2; sent only when set, else the provider default
     maxTokens: 1000,    // Max output tokens
-    maxRetries: 2,       // v0.11+: forwarded to the AI SDK call
-    abortSignal: ctx.abortSignal, // v0.11+: forwarded to the AI SDK call; inside a stage pass ctx.abortSignal so run.cancel interrupts the call
-    timeoutMs: 30_000,   // 1.0: per-call timeout, overrides AIHelperOptions.timeout.perCallMs; throws AICallTimeoutError
+    maxRetries: 2,       // forwarded to the AI SDK call
+    abortSignal: ctx.abortSignal, // forwarded to the AI SDK call; inside a stage pass ctx.abortSignal so run.cancel interrupts the call
+    timeoutMs: 30_000,   // Per-call timeout, overrides AIHelperOptions.timeout.perCallMs; throws AICallTimeoutError
   }
 );
 
@@ -293,7 +292,7 @@ console.log(result.outputTokens);
 console.log(result.cost);           // Calculated cost
 ```
 
-`maxRetries` and `abortSignal` (v0.11+) are also available on `generateObject` and `streamText` options — see below. `embed()` options take `abortSignal` and `timeoutMs` but not `maxRetries`.
+`maxRetries` and `abortSignal` are also available on `generateObject` and `streamText` options — see below. `embed()` options take `abortSignal` and `timeoutMs` but not `maxRetries`.
 
 No default `temperature` is sent by any call (`generateText`, `generateObject`, `streamText`, `ctx.step.ai.*`, `map`, the batch bodies): the provider's own default applies unless you set one. `generateObject` and `generateText` + `Output.object` send identical requests.
 
@@ -406,7 +405,7 @@ const result = await ai.embed(
   "The quick brown fox",
 );
 
-// Multiple texts (batch) -- as of v0.11, backed by the AI SDK's embedMany()
+// Multiple texts (batch) -- backed by the AI SDK's embedMany()
 // (a single round-trip) instead of one embed() call per text.
 const result = await ai.embed("text-embedding-004", [
   "First document",
@@ -779,10 +778,14 @@ const results = await batch.getResults(handle.id, {
 // Resolves to [{ ref, outcome: "cancelled" | "already-terminal" | "unsupported" }];
 // tries every batch, then throws the first error if a call failed.
 const cancelled = await batch.cancel?.(handle.id, { batchRefs: handle.refs });
-
-// Check if already recorded (avoid duplicate logging)
-const recorded = await batch.isRecorded(handle.id);
 ```
+
+`getResults` records the batch automatically. Skip a separate `isRecorded`
+read before collecting results. The helper caches a successful recording.
+The Prisma logger's `isRecorded(batchId)` tests whether any matching row
+exists. It cannot prove every request was recorded. Pass a complete batch
+to `recordResults` and keep request IDs stable. Retain the unique
+`(batchId, requestId)` key for concurrent retries.
 
 ### Cancelling batches
 
@@ -839,7 +842,7 @@ interface AIBatchRequest {
 Zod schemas are JavaScript objects and cannot round-trip JSON serialization across workflow suspend/resume. 
 
 When retrieving results from a resumed stage:
-- **With re-supplied schemas:** Pass `{ schemas: { [requestId]: schema } }` to `getResults(batchId, metadata)`. Responses are validated against the schema and returned with `validated: true`. If parsing or validation fails, the item returns `status: "failed"`.
+- **With re-supplied schemas:** Pass `{ ...state.metadata, schemas: { [requestId]: schema } }` to `getResults` so the persisted `batchRefs` travel with the schemas. Responses are validated against the schema and returned with `validated: true`. If parsing or validation fails, the item returns `status: "failed"`.
 - **Without re-supplied schemas:** Results return the raw parsed JSON or text with `validated: false`. A `WARN` is logged indicating unvalidated results.
 
 ```typescript
@@ -849,8 +852,8 @@ const handle = await batch.submit([
 ]);
 
 // getResults() -- after resume in checkCompletion()
-const results = await batch.getResults(handle.id, {
-  batchRefs: suspendedState.metadata?.batchRefs,
+const results = await batch.getResults(suspendedState.batchId, {
+  ...suspendedState.metadata,
   schemas: { "req-1": ItemSchema },
 });
 ```
@@ -866,7 +869,7 @@ Batch processing runs through AI SDK batch providers or OpenRouter's Batch API:
 | `openai` | OpenAI models via AI SDK | `@ai-sdk/openai` (optional peer >=4.0.53) |
 | `openrouter` | OpenRouter Batch API (HTTP) | None (uses direct fetch) |
 
-The native transports work with every release of the vendor packages. Earlier releases put the batch methods on the language model (`experimental_doStartBatch` and siblings); `@ai-sdk/google` 4.0.65 and the current `@ai-sdk/openai` / `@ai-sdk/anthropic` moved them to the provider (`provider.experimental_batch()`). The engine drives whichever seam the installed release exposes, and the HTTP requests are the same either way, so crash recovery and Google's schema substitution behave identically.
+The engine supports native batch methods on the language model (`experimental_doStartBatch` and related methods) and the provider (`provider.experimental_batch()`).
 
 > **Pricing Note:** Batch pricing is per-model (read from `batchInputCostPerMillion` / `batchOutputCostPerMillion` in the catalog), not a flat 50% discount. Many models are discounted by 50% or 75%, while some may differ.
 
@@ -929,7 +932,7 @@ const toolAI = stageAI.createChild("tool", "search");
 
 ## Manual Recording
 
-Record AI calls made outside the helper (e.g., direct SDK usage). Only the object form exists; the positional `recordCall(modelKey, prompt, response, tokens, options)` overload was removed at 1.0.
+Pass an object to `recordCall` for AI calls made outside the helper.
 
 ```typescript
 ai.recordCall({
@@ -963,9 +966,9 @@ const stats = await ai.getStats();
 
 ## Provider-Reported Cost
 
-`aiLogger.listCalls(topicPrefix)` reads rows by literal topic prefix on SQLite and PostgreSQL, including when the Prisma client exposes only one raw-read method.
+Use `getStats(topicPrefix)` for totals and per-model counts. The Prisma logger groups them in SQL. For tenant totals, use `costByTenant` with a bounded `[from, to)` window and optional label key. `listCalls(topicPrefix)` loads every matching call including prompt and response. Use a narrow literal prefix for individual call inspection. See [Query indexes](17-database-performance.md#query-indexes) for optional search indexes.
 
-Every result carries two cost numbers since 0.13:
+Use `cost` for accounting and inspect `reportedCostUsd` when a provider reports it.
 
 ```typescript
 const { text, cost, reportedCostUsd, costSource } = await ai.generateText(modelKey, prompt);
@@ -1021,12 +1024,10 @@ const models = listModels();
 const embeddingModels = listModels({ isEmbeddingModel: true });
 
 // One model; throws for an unregistered key. `getModel(key).supportsAsyncBatch` is the batch-capability check
-// (`getModelById`, `getRegisteredModel`, `listRegisteredModels`, `getDefaultModel`, `modelSupportsBatch`,
-// `printAvailableModels`, `ModelStatsTracker` and `ModelWithRecorder` were removed at 1.0).
 const model = getModel("gemini-2.5-flash");
 ```
 
-`ModelKey` is open: the type accepts any string and the exported zod schema is `z.string().min(1)`, so a `schemas.config` field typed with it no longer rejects an unregistered key at `run.create`. Validation happens at `getModel()` / the first call.
+`ModelKey` is open: the type accepts any string and the exported zod schema is `z.string().min(1)`, so a `schemas.config` field typed with it accepts an unregistered key at `run.create`. Validation happens at `getModel()` / the first call.
 
 ### Register Custom Models
 
@@ -1127,9 +1128,9 @@ interface AIStreamResult {
   rawResult: AISDKStreamResult | undefined;    // undefined when an AIAdapter supplied the stream
 }
 
-// v0.11+: discriminated union -- `result` only exists on "succeeded",
+// discriminated union -- `result` only exists on "succeeded",
 // `error` only exists on "failed". Check `status` before reading either.
-// v0.13+: `validated` indicates whether the result was validated against a re-supplied schema.
+// `validated` indicates whether the result was validated against a re-supplied schema.
 type AIBatchResult<T = string> =
   | {
       id: string;
@@ -1153,7 +1154,7 @@ type AIBatchResult<T = string> =
     };
 ```
 
-**Breaking in v0.11:** before this release, a failed result still carried a `result: T` field (an empty/placeholder value). Code that read `.result` without checking `.status` first will now see `undefined` instead of a placeholder. See [`../migrations/migrate-0.10-to-0.11.md`](../migrations/migrate-0.10-to-0.11.md) for the before/after migration pattern.
+Check `status === "succeeded"` before reading `result`. Failed requests carry an `error`.
 
 ## Complete Example
 

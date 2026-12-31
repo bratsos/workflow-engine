@@ -11,7 +11,7 @@ Workflows in **workflow-engine** are built as a sequence of **execution groups**
 
 ## Defining a Stage
 
-A stage is an atomic, retryable unit of execution, defined with `defineStage`. A stage that has to wait — for a provider batch, a polled job, a human — does so from inside its `execute()` with [durable steps](./durable-steps.md) (`ctx.step.waitFor`, `waitForSignal`, `sleep`, `ctx.step.ai.map`); the separate `defineAsyncBatchStage` of 0.x is no longer exported. Every stage must define:
+A stage is an atomic, retryable unit of execution, defined with `defineStage`. A stage that has to wait — for a provider batch, a polled job, a human — does so from inside its `execute()` with [durable steps](./durable-steps.md) (`ctx.step.waitFor`, `waitForSignal`, `sleep`, `ctx.step.ai.map`). Every stage must define:
 1. **`id`**: Unique string identifier.
 2. **`name`**: A human-friendly display name.
 3. **`schemas`**: Zod schemas defining its validated `input`, `output`, and `config`.
@@ -63,13 +63,11 @@ export const myStage = defineStage<MyContext>()({
 });
 ```
 
-The older form that spells out all five generics positionally (`defineStage<TId, TInput, TOutput, TConfig, TContext>({...})`) still works but is deprecated in favor of the curried form above — spelling out all five by hand is verbose, and silently loses `TId` string-literal inference if any of them are mistyped.
-
 ---
 
 ## Defining a Workflow
 
-Workflows chain stages together. The recommended way to build a workflow is `defineWorkflow`; the positional `WorkflowBuilder` constructor still works but is deprecated in its favor.
+Use `defineWorkflow` to chain stages together.
 
 ### `defineWorkflow` API (recommended)
 
@@ -140,31 +138,11 @@ const workflow = defineWorkflow("invoice", {
 | `absoluteTimeoutMs` | Wall-clock cap on one claimed job attempt, even while it heartbeats. A new claim starts a new deadline. The host's runaway sweep fails an overdue job. The default comes from the host. |
 | `maxConcurrent` | Maximum RUNNING jobs for this workflow across workers using the same Prisma queue. The default is unlimited. Use `createWorkflowRegistry` and configure the same limit on all workers claiming this workflow. The cap counts RUNNING jobs only. The [Prisma queue expression index](../persistence/prisma-setup.md#workflow-concurrency-index) is required for bounded claims. |
 
-`defineStage` and inline `.stage()` accept the retry and timeout options. Each stage option overrides its corresponding workflow option. The resolved options are stored on newly enqueued jobs. These options do not change the derived workflow version. Apply the [job queue schema upgrade](../migrations/job-runtime-controls.md) before deployment.
+`defineStage` and inline `.stage()` accept the retry and timeout options. Each stage option overrides its corresponding workflow option. The resolved options are stored on newly enqueued jobs. These options do not change the derived workflow version. See the [Prisma schema](../persistence/prisma-setup.md) for the corresponding job queue fields.
 
 ### Declaring a version
 
 `defineWorkflow(...).version("2026-09-04.1")` declares the definition version yourself; otherwise the engine derives one from the pipeline's structure. See [Definition Versioning](./definition-versioning.md).
-
-### Positional `WorkflowBuilder` API (deprecated)
-
-**Deprecated:** `inputSchema` and the output schema are both plain `z.ZodTypeAny`, so positional arguments of the same type are easy to transpose by accident. Prefer `defineWorkflow` above instead.
-
-```typescript
-import { WorkflowBuilder } from "@bratsos/workflow-engine";
-import { z } from "zod";
-import { extractTextStage } from "./stages";
-
-export const myWorkflow = new WorkflowBuilder(
-  "text-analyzer",                  // Workflow ID
-  "Text Analyzer",                  // Display Name
-  "Downloads and analyzes text",    // Description
-  z.object({ url: z.string().url() }), // Input Schema
-  z.object({ wordCount: z.number() })  // Final Output Schema
-)
-  .pipe(extractTextStage)
-  .build();
-```
 
 ---
 

@@ -47,7 +47,6 @@ session, under your row-level security policies.
 - [Best Practices](#best-practices)
 - [API Reference](#api-reference)
 - [Troubleshooting](#troubleshooting)
-- [Upgrading](#upgrading)
 
 ---
 
@@ -58,7 +57,7 @@ session, under your row-level security policies.
 | **Type-Safe** | Full TypeScript inference from input to output across all stages |
 | **Async-First** | Long-running operations: a stage submits a provider batch, releases its lease, and resumes hours later from the step ledger |
 | **AI cost as data** | Tokens and cost on `WorkflowRun.totalCost` in the stage's own transaction, priced from the endpoint actually dispatched to — batch prices for a batch call |
-| **Event-Driven** | Transactional outbox delivers at least once until the retry budget is exhausted. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate by the outbox `eventId`. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Order is decided at claim time. A replayed dead letter is delivered after later events of its run already claimed or published before replay. After replay, later unclaimed events wait behind it. Dead letters await `plugin.replayDLQ`; engine progress never depends on the sink. After `run.purge`, a flush skips a live claim until it completes or expires, skips published rows, and skips dead letters until replay. The engine never deletes outbox rows; operators remove them with SQL. |
+| **Event-Driven** | Transactional outbox delivers at least once until the retry budget is exhausted. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate by the outbox `eventId`. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Order is decided at claim time. A replayed dead letter is delivered after later events of its run already claimed or published before replay. After replay, later unclaimed events wait behind it. Dead letters await `plugin.replayDLQ`; engine progress never depends on the sink. Age-based `run.purge` keeps outbox rows. Targeted erasure deletes them. `engine.prune` can remove eligible published events of terminal runs. |
 | **Parallel Execution** | Independent stages in one execution group run concurrently. Pipelines are linear -- there is no arbitrary DAG and no child workflows |
 | **Durable steps** | `ctx.step.*` results are keyed by name in a step ledger: exactly-once *recording*, at-least-once *execution*, with a derived `externalKey` so a reclaim adopts an external effect rather than repeating it |
 | **Definition versioning** | A run is pinned to the structural version it was created under, and a host claims only runs it serves, so a rolling deploy cannot change a run's shape mid-flight |
@@ -93,7 +92,7 @@ npm install -D prisma@7
 
 The engine supports Prisma 6, 7 and 8. Install `prisma` as a local dependency: `npx prisma` without a local install runs Prisma 8, so a Prisma 6 or 7 project that skips it runs the wrong major.
 
-**Prisma 6** uses `@prisma/client` without a driver adapter on PostgreSQL and SQLite. For SQLite, use Prisma `6.19.3`, convert the shipped schema as described below, and add `?connection_limit=1` to the file URL. It receives only security patches until 2026-11-19 ([Prisma's release status](https://www.prisma.io/docs/orm/release-status)), so start new projects on 7.
+**Prisma 6** uses `@prisma/client` without a driver adapter on PostgreSQL and SQLite. For SQLite, use Prisma `6.19.3`, convert the shipped schema as described below, and add `?connection_limit=1` to the file URL. The default setup for new projects here uses Prisma 7.
 
 **Prisma 7** uses `@prisma/adapter-pg` on PostgreSQL and `@prisma/adapter-better-sqlite3` on SQLite. The SQLite path is tested with Prisma and its adapter at `7.10.1`; the full clean-room schema conversion and client setup are in [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
 
@@ -111,7 +110,7 @@ npm install --save-exact @prisma/orm-sqlite@8.0.1-ea.0 temporal-polyfill@^1.0.8
 npm install --save-dev --save-exact prisma@8.0.1
 ```
 
-Use the [Prisma 8 setup](#prisma-8-database-setup) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories. Existing projects on the pinned release candidates can keep their current versions and contracts.
+Use the [Prisma 8 setup](#prisma-8-database-setup) to render the contract for your target. Wrap the runtime with `fromPrisma8(db)` and pass `{ databaseType: "sqlite" }` to SQLite-aware factories. The pinned release candidates use the matching shipped contracts.
 
 > `@ai-sdk/google` and `@openrouter/ai-sdk-provider` are direct dependencies of `@bratsos/workflow-engine`. OpenRouter models and OpenRouter `:batch` processing need no extra vendor SDK; when `@ai-sdk/anthropic` / `@ai-sdk/openai` is absent and OpenRouter can batch the model, automatic fallback forwards the client options. A provider policy permits fallback with an unset `baseURL` or the canonical OpenRouter base URL.
 
@@ -130,8 +129,7 @@ npm install @bratsos/workflow-engine-host-node@alpha
 npm install @bratsos/workflow-engine-host-serverless@alpha
 
 # Optional: embeddable operational console (a fetch handler + UI you mount in your app).
-# No @alpha here: its `alpha` tag is an old version that does not install, and its
-# version must match the engine's alpha exactly.
+# Install the console release matching your engine version without @alpha.
 npm install @bratsos/workflow-engine-console
 ```
 
@@ -140,6 +138,8 @@ npm install @bratsos/workflow-engine-console
 ## Getting Started
 
 ### 1. Database Setup
+
+See [Database performance](skills/workflow-engine/references/17-database-performance.md#query-indexes) for query indexes, profiling and retention sizing.
 
 The engine requires persistence tables. The package ships the reference schema at `node_modules/@bratsos/workflow-engine/prisma/schema.prisma` for Prisma 6 and 7. For Prisma 8, follow [Prisma 8 database setup](#prisma-8-database-setup) below. Add the models to your schema (in a project with no schema yet, copy the whole Prisma 6 or 7 file: it carries the `generator` and `datasource` blocks too):
 
@@ -191,30 +191,16 @@ model WorkflowRun {
   // List orderings. Every "recent runs" view -- the console's included --
   // is newest-first, optionally narrowed by status, workflow or tenant, and pages
   // on the keyset (createdAt, id), so the tiebreaker travels in the index
-  // and a page is one index range scan with no sort node. These replace
-  // the bare @@index([status]) / @@index([workflowId]): a composite whose
-  // leading column is the same serves every lookup the single-column
-  // index served.
+  // and a page can use an ordered index scan.
   @@index([createdAt(sort: Desc), id(sort: Desc)])
   @@index([status, createdAt(sort: Desc), id(sort: Desc)])
   @@index([workflowId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
-  // The claim: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED, run maxClaimsPerTick times per tick
-  // per host. The same shape job_queue already indexes, and it needs its
-  // own: the (status, createdAt DESC, id DESC) index above cannot serve it
-  // because priority is not in it, so the claim reads every PENDING row
-  // and top-N sorts it. Measured on Postgres 16, 300k runs / 60k pending:
-  // 11.8-15.1 ms before, 0.008-0.022 ms after, for 9 MB of index.
+  // The run claim orders PENDING runs by descending priority and oldest
+  // creation time. A newest-first list index cannot provide that ordering.
   @@index([status, priority(sort: Desc), createdAt])
-  // Definition versioning. The first serves a lookup narrowed to one
-  // version with no workflow. The second is the narrow stand-in for the
-  // @@index([status]) the list orderings above replaced -- a status count
-  // runs index-only off it (3.3 ms at 60k rows, against a heap scan) --
-  // and it also narrows the version-filtered claim. It does NOT cover
-  // `run.listVersions`: that handler passes no status filter and its
-  // aggregate asks for a MIN(createdAt) the index does not carry, so all
-  // three of its shapes plan a parallel sequential scan whatever is here.
+  // Version lookups and claims filtered by status and served versions.
+  // An unfiltered version report can still scan the full history.
   @@index([definitionVersion])
   @@index([status, workflowId, definitionVersion])
   @@map("workflow_runs")
@@ -271,7 +257,7 @@ model WorkflowStage {
   steps           WorkflowStep[]
 
   @@unique([workflowRunId, stageId])
-  @@index([status])
+  @@index([status, nextPollAt])
   @@index([nextPollAt])
   @@map("workflow_stages")
 }
@@ -299,7 +285,7 @@ model WorkflowStep {
   updatedAt      DateTime      @updatedAt
 
   @@unique([stageRecordId, stepId])
-  @@index([stageRecordId])
+  @@index([stageRecordId, seq])
   @@map("workflow_steps")
 }
 
@@ -314,7 +300,7 @@ model WorkflowLog {
   message         String
   metadata        Json?
 
-  @@index([workflowRunId])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowStageId])
   @@map("workflow_logs")
 }
@@ -350,7 +336,13 @@ model AICall {
   response      String   @db.Text
   inputTokens   Int
   outputTokens  Int
-  cost          Float
+  cost              Float
+  estimatedCost     Float?
+  reportedCost      Float?
+  costSource        String?
+  servedBy          String?
+  cachedInputTokens Int?
+  reasoningTokens   Int?
   workflowRunId String?
   tenantId      String?
   labels        Json?
@@ -396,7 +388,7 @@ model WorkflowAnnotation {
 
   @@unique([workflowRunId, key, idempotencyKey])
   @@index([workflowRunId, key])
-  @@index([workflowRunId, createdAt])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowRunId, scope])
   @@index([workflowRunId, actorId])
   @@index([workflowStageRecordId])
@@ -427,26 +419,10 @@ model JobQueue {
   absoluteTimeoutMs  Int?
   absoluteExpiresAt  DateTime?
 
-  // One job row per stage per run. `run.redrive` retires the rows of the
-  // stages it replaces or reopens, and every enqueue path is idempotent on
-  // this pair, so
-  // the invariant is declared here rather than left implicit. Adding it to
-  // an existing database requires collapsing any duplicate rows first --
-  // see the 0.13 -> 1.0 migration guide.
+  // One job per stage per run. Redrive replaces jobs with fresh IDs.
   @@unique([workflowRunId, stageId])
-  // The dequeue: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED. This replaces the bare
-  // @@index([status, priority]) -- a composite whose leading columns are
-  // the same serves every lookup that one served. Carrying the createdAt
-  // tiebreak is what removes the sort node: without it a deep queue reads
-  // and sorts every PENDING row on every claim (measured on Postgres 16,
-  // flat priorities: 0.55 ms at 1,000 ready rows, 26.7 ms at 50,000; with
-  // it, 0.03 ms and 0.04 ms -- flat with depth).
-  //
-  // It costs more on disk than the index it replaces, and the reason is
-  // worth knowing: (status, priority) is almost entirely duplicate keys,
-  // which btree deduplication collapses, while adding createdAt makes
-  // every key distinct. Measured at 150,000 rows: 1 MB -> 10 MB.
+  // Dequeue PENDING jobs by descending priority and oldest creation time.
+  // Delayed, locked and unserved jobs can require extra index probes.
   @@index([status, priority(sort: Desc), createdAt])
   // Queue health reports the age of the oldest waiting job as
   // MIN("createdAt") within a status. Completed rows are retained rather
@@ -473,6 +449,7 @@ model OutboxEvent {
   deliveryClaim   String?
   retryCount      Int       @default(0)
   dlqAt           DateTime?
+  pruneTerminal   Boolean   @default(false)
 
   @@unique([workflowRunId, sequence])
   @@index([publishedAt, dlqAt, workflowRunId, deliveryClaim], map: "outbox_events_delivery_run_idx")
@@ -531,7 +508,7 @@ Prisma 7 sets the URL in `prisma.config.ts` (`defineConfig({ schema: "prisma/sch
 
 #### Prisma 8 database setup
 
-For a new PostgreSQL 16 database with Prisma 8.0.1, render the engine models and their index ordering. If you already have a contract, write the output to a separate file and merge the capabilities, enum and models into yours.
+For PostgreSQL 16 with Prisma 8.0.1, render the engine models and their index ordering. If you already have a contract, write the output to a separate file and merge the capabilities, enum and models into yours.
 
 ```bash
 mkdir -p prisma
@@ -559,16 +536,13 @@ npx prisma db verify --strict
 
 Keep `TimestampString(3)` timestamps and a native PostgreSQL status enum. If you rename the enum, pass its name as `statusEnumName` to `createPrismaWorkflowPersistence`. The rendered contract includes all six descending indexes. Skip `mixed-order-indexes.sql` with this contract.
 
-**Pinned release candidates.** With `prisma@8.0.0-rc.29` and either target at `8.0.0-rc.21`, use the shipped `prisma/contract.prisma` for PostgreSQL or `prisma/contract-sqlite.prisma` for SQLite. Only the pinned PostgreSQL setup needs the companion index SQL on a fresh database. See [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#prisma-8) for the RC instructions and for existing databases.
+**Pinned release candidates.** With `prisma@8.0.0-rc.29` and either target at `8.0.0-rc.21`, use the shipped `prisma/contract.prisma` for PostgreSQL or `prisma/contract-sqlite.prisma` for SQLite. Only the pinned PostgreSQL setup needs the companion index SQL. See [Prisma Setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#prisma-8) for the RC instructions.
 
 For SQLite on Prisma 6 or 7, convert the complete shipped `prisma/schema.prisma` for SQLite: remove the native `Status` enum and `@db.Text`, convert the three status fields to `String`, and change `WorkflowRun.config` to `@default(dbgenerated("'{}'"))`. Prisma 6 uses its native client with `connection_limit=1`; Prisma 7 uses `@prisma/adapter-better-sqlite3@7.10.1`. The [full clean-room setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8) includes the conversion script and cross-platform absolute SQLite URL handling that preserves spaces and Unicode in file paths.
 
-For an existing SQLite file, use the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors). Run one major per file. Prisma 8 → 6 requires a fresh file.
+Use one Prisma major per SQLite file. See [Switching SQLite Prisma majors](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors) for file compatibility.
 
 For SQLite Early Access, replace `postgres` with `sqlite` in the render command and configure `@prisma/orm-sqlite/config` with a new `file:./dev.db` connection. After `prisma contract emit` and `prisma db init`, build the client with `sqlite({ contract, path: "./dev.db" })`. Pass `createPrismaWorkflowPersistence(fromPrisma8(db), { databaseType: "sqlite" })` and the same option to the other SQLite-aware factories. See the [full SQLite setup](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8).
-
-
-Upgrading from 0.13? The database checklist in `skills/workflow-engine/migrations/migrate-0.13-to-1.0.md` has the exact SQL (`workflow_steps`, the two `workflow_runs` columns, `workflow_definitions`, the index set above), `CONCURRENTLY` where it matters.
 
 ### 2. Define Your First Stage
 
@@ -667,10 +641,13 @@ import { documentProcessorWorkflow } from "./workflows/document-processor";
 // Prisma 7. Prisma 6: `new PrismaClient()`. Prisma 8: `const prisma = fromPrisma8(db)` (see "Prisma 8 client" below).
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 
+// Reuse these adapters in the host, status endpoint and runAndWait.
+const persistence = createPrismaWorkflowPersistence(prisma);
+const jobTransport = createPrismaJobQueue(prisma);
 const kernel = createKernel({
-  persistence: createPrismaWorkflowPersistence(prisma),
+  persistence,
   blobStore: createPrismaBlobStore(prisma), // any BlobStore shared by every process
-  jobTransport: createPrismaJobQueue(prisma),
+  jobTransport,
   stepLedger: createPrismaStepLedger(prisma), // durable steps (ctx.step.*)
   services: { aiLogger: createPrismaAICallLogger(prisma) }, // ctx.ai / ctx.step.ai
   eventSink: myEventSink,                   // EventSink implementation: { emit }
@@ -718,7 +695,7 @@ import { createNodeHost } from "@bratsos/workflow-engine-host-node";
 
 const host = createNodeHost({
   kernel,
-  jobTransport: createPrismaJobQueue(prisma),
+  jobTransport,
   workerId: "worker-1",
   orchestrationIntervalMs: 10_000,
   jobPollIntervalMs: 1_000,
@@ -862,11 +839,13 @@ Hosts wrap the kernel with environment-specific process management:
 - `createPrismaWorkflowPersistence(prisma, { statusEnumName?, now?, definitionVersioning?, databaseType? })` - PostgreSQL or SQLite via Prisma; pass `databaseType: "sqlite"` for SQLite
 - `createPrismaJobQueue(prisma, { fairness?: { maxConcurrentPerGroup, groupBy }, databaseType? })` - PostgreSQL with `FOR UPDATE SKIP LOCKED`; SQLite uses the single-process path
 - `createPrismaStepLedger(prisma, { databaseType? })` - PostgreSQL or SQLite (`workflow_steps`)
-- `createPrismaBlobStore(prisma)` - PostgreSQL or SQLite (`workflow_blobs`), a shared blob store without object storage
+- `createPrismaBlobStore(prisma, { databaseType? })` - PostgreSQL or SQLite (`workflow_blobs`), a shared blob store without object storage
 - `createPrismaAICallLogger(prisma, { databaseType? })` - PostgreSQL or SQLite
-
-SQLite engine writes through one root client are queued. Root reads are allowed, but raw consumer transactions do not use the engine's queue and can contend with writes. Do not share one SQLite file across engine processes; use PostgreSQL for a multi-process deployment.
 - `InMemoryWorkflowPersistence`, `InMemoryJobQueue`, `InMemoryStepLedger`, `InMemoryAICallLogger` from `@bratsos/workflow-engine/testing`; `InMemoryBlobStore`, `FakeClock`, `CollectingEventSink` from `@bratsos/workflow-engine/kernel/testing`
+
+Use one host process per SQLite file and share one root client. Pass `{ databaseType: "sqlite" }` to each factory. Writes are serialized. Prisma 8 can briefly block root reads for writes and commits. Construct transaction-scoped adapters over `tx` so reads and writes participate in the transaction. Finish iterators promptly and use PostgreSQL for multiple host processes.
+
+Use `getStats` for AI totals and `costByTenant` for a tenant and time window. `listCalls` loads the matching prompts and responses. Pass complete batches with stable request IDs for recording. `getResults` records automatically. For stage outputs, the Prisma blob store reads exact keys in bounded batches. Keep results compact because every replay still needs to read its inputs.
 
 A custom adapter is held to the same contract as the bundled ones by `persistenceConformanceSuite`, `jobQueueConformanceSuite`, `stepLedgerConformanceSuite` and `aiCallLoggerConformanceSuite` (all from `/testing`, each taking your test primitives as a third argument).
 
@@ -997,7 +976,7 @@ async execute(ctx) {
 }
 ```
 
-- `lease` and `retryDelay` take milliseconds or a duration string (`"30s"`, `"5m"`); `leaseMs` / `retryDelayMs` still work as deprecated aliases.
+- `lease` and `retryDelay` take milliseconds or a duration string (`"30s"`, `"5m"`).
 - Concurrent steps under `Promise.all` are fine: when one suspends, the in-flight siblings are allowed to finish and record first.
 - Two steps sharing a key in one stage invocation throw `DuplicateStepKeyError`.
 - A step's outcome is recorded first-write-wins under a compare-and-set; if two workers ever ran the same body, a `step.outcome-conflict` annotation says so.
@@ -1073,7 +1052,7 @@ to suppress stored text or to set an expiry on captured text. Set both
 `ai.flush()` waits for calls, stream reads and writes that can still write a row at the end of a request.
 Stage outcomes do not wait for accounting writes. Text capture covers AI call
 rows and trace output; provider error messages, which can echo request text,
-are stored elsewhere as before. Apply separate retention to caller metadata,
+can still appear in workflow records. Apply separate retention to caller metadata,
 workflow data, durable results and application logs.
 
 
@@ -1104,13 +1083,13 @@ async execute(ctx) {
 }
 ```
 
-`run.cancel` cancels every provider batch the run created that has not ended (OpenAI, Anthropic and Gemini; OpenRouter has no cancel call and reports `unsupported`) and reports one outcome per batch in `RunCancelResult.batches`; a batch that may still be running is also a WARN log on the run. A repeated `run.cancel` retries the cancels that did not take effect. `run.redrive` never adopts or waits on a cancelled batch: it submits a new one. Every worker must run 1.0.0-alpha.21 or later before you rely on cancel followed by redrive, because an older worker can adopt the cancelled batch.
+`run.cancel` cancels every provider batch the run created that has not ended (OpenAI, Anthropic and Gemini; OpenRouter has no cancel call and reports `unsupported`) and reports one outcome per batch in `RunCancelResult.batches`; a batch that may still be running is also a WARN log on the run. A repeated `run.cancel` retries the cancels that did not take effect. `run.redrive` never adopts or waits on a cancelled batch: it submits a new one.
 
 A worker that dies between the provider accepting a batch and the ledger recording it is the expensive failure. On a replay the submit step adopts the batch carrying its `externalKey` (OpenAI metadata, Google `displayName`); on transports with nothing to search (Anthropic, OpenRouter) it throws `BatchNotAdoptableError` rather than pay twice — `batch: { onReclaim: "resubmit" }` opts back into resubmitting. Batch capability comes from the model registry: `getModel(key).supportsAsyncBatch`, with `batchProvider` naming the transport.
 
 ### Annotations (Provenance)
 
-Available from **v0.8.0**. A first-class API for attaching typed key-value facts to runs and stages so future agents can understand *why* something happened. Inspired by OpenTelemetry semantic conventions: dot-namespaced flat keys, scalar/array values, separate `payload` slot for rich blobs.
+Attach typed, dot-namespaced facts to runs and stages. A batch produces one annotation row per key. Each row copies the payload, so store large evidence once and attach its key.
 
 Annotations are **durable** — writes are buffered during stage execution and flushed atomically with the stage outcome. Not fire-and-forget.
 
@@ -1161,9 +1140,9 @@ await kernel.annotations.list(runId, { keyPrefix: "decision." });  // by namespa
 await kernel.annotations.list(runId, { actorId: "triage-v3" });    // by actor
 ```
 
-**Migration from `WorkflowRun.metadata`**: the `metadata` parameter on `run.create` was removed in 1.0 — pass `annotations` instead. Existing rows are still projected as virtual `legacy.metadata.*` annotations when you call `kernel.annotations.list(...)`. The engine writes annotations of its own: `run.supersededAttempt` archives every stage record a redrive replaces, and `step.outcome-conflict` records a step body that ran more than once.
+The engine writes annotations of its own: `run.supersededAttempt` archives every stage record a redrive replaces, and `step.outcome-conflict` records a step body that ran more than once.
 
-Well-known conventions live in `@bratsos/workflow-engine/conventions`: `Trigger.*`, `Decision.*`, `Approval.*`, `Revision.*`. Custom org keys keep working with the string form. See the [v0.8 migration guide](skills/workflow-engine/migrations/migrate-0.7-to-0.8.md) and the [annotations skill reference](skills/workflow-engine/references/10-annotations.md) for details.
+Well-known conventions live in `@bratsos/workflow-engine/conventions`: `Trigger.*`, `Decision.*`, `Approval.*`, `Revision.*`. Custom org keys keep working with the string form. See the [annotations skill reference](skills/workflow-engine/references/10-annotations.md) for details.
 
 ### Config Presets
 
@@ -1193,18 +1172,25 @@ await kernel.dispatch({
 });
 ```
 
-The resumed stage keeps its step ledger: completed steps are answered from it, so a stage that finished 9 of 10 steps re-runs only the tenth, and external keys stay the same. `run.rerunFrom` still works (it delegates to the same code) but is deprecated.
+The resumed stage keeps its step ledger: completed steps are answered from it, so a stage that finished 9 of 10 steps re-runs only the tenth, and external keys stay the same.
 
 ### Retention
 
-Nothing deletes runs unless you ask. `run.purge` — `{ olderThan, statuses?, limit? }` → `{ purged, workflowRunIds }` — clears a terminal run's step ledger, job rows and blobs and deletes the run with its stages, logs, artifacts and annotations. It does not touch the run's `outbox_events` or `ai_calls` rows: nothing in the engine deletes outbox rows, so remove them with SQL. Selection commits before cleanup, which runs outside that transaction; the run is deleted last. A cleanup failure rejects dispatch and leaves the run available to a later purge. Cleanup can be partial, so custom ports must tolerate repeated cleanup. A run redriven during the sweep is kept, and `workflowRunIds` names only the runs deleted. Both hosts run it on the maintenance tick when given `retention: { olderThanMs, statuses?, limit? }`:
+Set retention windows for the data you need to replay, deduplicate and deliver. The hosts apply `prune` before `retention` on each maintenance tick. Both are off by default.
+
+- `engine.prune` independently bounds AI call history, expired AI text, published events of terminal runs and completed idempotency keys. Prune eligible published events **before** deleting their parent runs. Give pruning enough time and capacity to drain the backlog.
+- Age-based `run.purge` removes eligible terminal runs, stage records, logs, artifacts, annotations, steps, jobs and blobs. It leaves outbox events and AI calls for their own policies. Cleanup can be partial and retried. The limit counts runs, so check the number of children and blobs per run.
+- For targeted erasure, dispatch `run.purge` with `workflowRunIds` or `tenantId` and configure `services.aiLogger.deleteForRuns`. This also removes attributed AI calls, outbox events and idempotency keys. Check `skipped` for live runs and retry `incomplete` results.
+
+See [database performance](skills/workflow-engine/references/17-database-performance.md#sql-for-specific-workloads) for the retention indexes and triggers. For example, to retain published events for seven days and terminal runs for thirty days, monitor both limits and keep the outbox backlog below the run cutoff.
 
 ```typescript
 createNodeHost({
   kernel,
   jobTransport,
   workerId: "worker-1",
-  retention: { olderThanMs: 30 * 24 * 60 * 60 * 1000, limit: 100 },
+  prune: { outbox: { publishedOlderThanMs: 7 * 86_400_000 }, limit: 500 },
+  retention: { olderThanMs: 30 * 86_400_000, limit: 100 },
 });
 ```
 
@@ -1212,11 +1198,11 @@ createNodeHost({
 
 `run.create` pins a run to a version of the workflow's *structural contract* — stage ids and order, execution groups, dependencies, modes, and the JSON Schema of every input/output/config schema — and stores that structure in `workflow_definitions`. Stage names, descriptions and bodies are excluded, so editing what a stage does never forks a run in flight. The version is a derived `sha256-…` hash unless you declare one with `defineWorkflow(...).version("2026-09-04.1")`; re-registering a declared version with a different structure throws `DefinitionVersionConflictError`.
 
-With a registry built by `createWorkflowRegistry`, a host claims and polls only runs whose `(workflowId, version)` it serves, so a rolling deploy cannot change a run's shape mid-flight; a job for a version this build cannot serve is deferred, not failed (`ghostReason: "version"`). `serves: "all"` on the host restores the pre-1.0 predicate. `run.listVersions` reports which versions still have runs and which of them nobody here serves (`unservedHere`); `run.redrive` with `definitionVersion` moves those forward. In CI, `shadowVersions` / `shadowRuns` / `assertShadowCompatible` from `/testing` diff a candidate build against the versions with live runs. A database without the `workflow_definitions` table still starts, with versioning off.
+With a registry built by `createWorkflowRegistry`, a host claims and polls only runs whose `(workflowId, version)` it serves, so a rolling deploy cannot change a run's shape mid-flight; a job for a version this build cannot serve is deferred, not failed (`ghostReason: "version"`). `serves: "all"` on the host disables the host version filter. `run.listVersions` reports which versions still have runs and which of them nobody here serves (`unservedHere`); Keep a matching worker for active runs. Use `run.redrive` with `definitionVersion` to re-pin a terminal run. In CI, `shadowVersions` / `shadowRuns` / `assertShadowCompatible` from `/testing` diff a candidate build against the versions with live runs. A database without the `workflow_definitions` table still starts, with versioning off.
 
 ### Enqueue from SQL
 
-`sql/enqueue.sql` defines `workflow_engine_enqueue(idempotency_key, workflow_id, workflow_name, input, config?, priority?, definition_version?)` and a nine-argument form that adds `tenant_id` and `labels` and takes all nine. Install it after creating the engine tables; the same file upgrades the released function in place and keeps its grants. Existing callers need no new `EXECUTE` grant; grant it on the nine-argument form to the roles that pass a tenant or labels. A role limited to column-level table grants also needs the two column grants in the migration guide. A trigger or a non-TypeScript service can then create a run in its own transaction.
+`sql/enqueue.sql` defines `workflow_engine_enqueue(idempotency_key, workflow_id, workflow_name, input, config?, priority?, definition_version?)` and a nine-argument form that adds `tenant_id` and `labels` and takes all nine. Install it after creating the engine tables. Grant `EXECUTE` on the signatures the role calls. Include `workflow_runs.tenantId` and `workflow_runs.labels` in column-level `INSERT` grants and `idempotency_keys.workflowRunId` in `UPDATE` grants. A trigger or another service can enqueue a run in its own transaction.
 
 ```sql
 PERFORM workflow_engine_enqueue(
@@ -1322,8 +1308,9 @@ if (response.status === 401) {
 | `run.transition` | Advance to next stage group | `workflowRunId` |
 | `run.cancel` | Cancel a running workflow (cascades to stages + jobs, aborts the running body) | `workflowRunId`, `reason?` |
 | `run.redrive` | Retry from the last failure, restart, or resume at a stage; archives the superseded attempt | `workflowRunId`, `from?`, `definitionVersion?` |
-| `run.rerunFrom` | **Deprecated** — use `run.redrive` | `workflowRunId`, `fromStageId` |
-| `run.purge` | Delete terminal runs older than a cutoff with their stages, logs, artifacts, annotations, step ledger, jobs and blobs (not `outbox_events`) | `olderThan`, `statuses?`, `limit?` |
+| `run.purge` | Apply age retention or targeted erasure | `olderThan` with `statuses?` and `limit?`, `workflowRunIds`, or `tenantId` with `limit?` |
+| `engine.stats` | Sample active run, job, stage and outbox counts and oldest work | No options required |
+| `engine.prune` | Apply bounded retention per table | `aiCalls?`, `aiCallText?`, `outbox?`, `idempotencyKeys?`, `limit?` |
 | `run.listVersions` | Per-version run counts: which versions have drained, which nobody here serves | `workflowId?`, `definitionVersion?` |
 | `job.execute` | Execute a single stage (multi-phase transactions) | `idempotencyKey?`, `workflowRunId`, `workflowId`, `stageId`, `config`, `attempt?`, `maxAttempts?`, `abortSignal?` |
 | `job.heartbeat` | Renew a job lease and report whether the work is still wanted (feeds `abortSignal`) | `jobId`, `workflowRunId`, `attempt?` |
@@ -1365,6 +1352,7 @@ The full table is in the [host-node README](../workflow-engine-host-node/README.
 | `staleLeaseThresholdMs` | `number` | 300000 | Heartbeat lease threshold: a job whose lease is older is re-queued |
 | `jobAbsoluteTimeoutMs` | `number` | 3600000 | Absolute cap on one job claim; `0` disables |
 | `serves` | `ServedDefinition[] \| "all"` | from registry | Which definition versions this host claims and polls |
+| `prune` | `PruneOptions` | off | `engine.prune` on each tick before run retention |
 | `retention` | `RetentionOptions` | off | `run.purge` on every tick |
 
 ### Serverless Host
@@ -1475,19 +1463,9 @@ A `ctx.step.run` left `running` by a killed process is held by its step lease un
 
 ### `PrismaClient is not assignable to EnginePrismaClient`
 
-One of the delegates the adapter needs is missing from your generated client — after 1.0, almost always `workflowStep` (and `workflowDefinition`). Add the models from the schema above and re-run `prisma generate`. On Prisma 8 there is no generated client to be incomplete: `fromPrisma8(db)` throws `the contract has no model for the engine table "..."` instead, naming the table to copy from the matching contract. The PostgreSQL contract requires `TimestampString(3)` and the native `Status` enum; SQLite uses its own `DateTime` and text-status contract.
+One of the delegates the adapter needs is missing from your generated client. Add the models from the schema above and re-run `prisma generate`. On Prisma 8 there is no generated client to be incomplete: `fromPrisma8(db)` throws `the contract has no model for the engine table "..."` instead, naming the table to copy from the matching contract. The PostgreSQL contract requires `TimestampString(3)` and the native `Status` enum; SQLite uses its own `DateTime` and text-status contract.
 
 ---
-
-## Upgrading
-
-Migration guides ship inside the package at `node_modules/@bratsos/workflow-engine/skills/workflow-engine/migrations/` (one per release, `migrate-X.Y-to-A.B.md`) and on the docs site. A codemod applies the mechanical renames and lists every manual item with a file and line:
-
-```bash
-npx workflow-engine-codemod --from 0.13          # or --from 0.11 / 0.12; add --dry-run to preview
-```
-
-The 0.13 → 1.0 guide (`migrate-0.13-to-1.0.md`) has the column-level database checklist with SQL, the API removals with replacements, the `defineAsyncBatchStage` → `ctx.step.ai.map` migration, `createKernel({ services, stepLedger })`, the AI SDK peer ranges and the behaviour changes. The codemod flags `defineAsyncBatchStage`, `checkCompletion`, `requireStageOutput`, `experimental_output` and the removed model helpers with the guide pointer.
 
 ## License
 

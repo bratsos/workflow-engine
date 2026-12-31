@@ -10,7 +10,7 @@ Async batch stages allow workflows to:
 3. Resume automatically when results are ready
 4. Achieve significant cost savings on large AI workloads (discounted per-model batch pricing)
 
-**Since 1.0 the preferred way to run an AI batch is `ctx.step.ai.map(id, items, { policy: "batch" | "auto" })` inside an ordinary `defineStage`** -- one primitive with the same schema validation and repair on the realtime and batch paths, crash-safe submits, and no `checkCompletion` to write. See [12-durable-steps.md](12-durable-steps.md) ("`ctx.step.ai`" and "Migrating an async-batch stage to steps"). This reference covers the lower-level `ai.batch()` API and the async-batch *stage mode*, which still runs: `defineAsyncBatchStage` is no longer exported from the root or `/client` entries, and `defineStage({ mode: "async-batch", checkCompletion })` is the same thing. `npx workflow-engine-codemod --from 0.13` flags every remaining use.
+Prefer [durable steps](12-durable-steps.md) for AI batches. Use `ctx.step.ai.map(id, items, { policy: "batch" })` or choose `"auto"` for automatic routing. Both paths support schema validation, repair and crash recovery. For custom submission and polling use `ai.batch()` with `defineStage({ mode: "async-batch", checkCompletion })` as shown below.
 
 ## Creating an Async Batch Stage
 
@@ -29,15 +29,8 @@ const batchStage = defineStage({
     config: ConfigSchema,
   },
 
-  // Called when stage starts OR resumes
+  // Submit once and return the handle in suspended state.
   async execute(ctx) {
-    // Check if resuming from suspension
-    if (ctx.resumeState) {
-      // Stage was suspended, resumeState contains cached data
-      return handleResume(ctx);
-    }
-
-    // First execution - submit batch and suspend
     return submitAndSuspend(ctx);
   },
 
@@ -50,29 +43,10 @@ const batchStage = defineStage({
 
 ## Execute Function
 
-The `execute` function handles both initial execution and resume:
+Return the provider handle in `state`. The orchestrator polls `checkCompletion` and persists its output directly. Polls can run in another worker, so keep the references in `state.metadata.batchRefs`. For a submission that must survive a crash between provider acceptance and persistence, use the durable batch API.
 
 ```typescript
 async execute(ctx) {
-  // ===================
-  // Resume Path
-  // ===================
-  if (ctx.resumeState) {
-    // Check for cached results
-    const cached = await ctx.storage.load(ctx.storage.getStageKey(ctx.stageId, "batch-result"));
-    if (cached) {
-      return { output: cached };
-    }
-
-    // If no cache, the checkCompletion already saved results
-    // This path shouldn't normally be hit
-    throw new Error("Resume called but no cached results found");
-  }
-
-  // ===================
-  // Initial Execution
-  // ===================
-
   // Get data from previous stages
   const extraction = ctx.require("data-extraction");
 
@@ -88,24 +62,13 @@ async execute(ctx) {
   // ctx.ai is the stage-scoped helper the kernel builds from
   // createKernel({ services }); its calls log under workflow.<runId>.stage.<stageId>.
   const batch = ctx.ai.batch("claude-sonnet-4-20250514", "anthropic");
-  // Or via OpenRouter with injected credentials:
-  // const batch = ctx.ai.batch("openai/gpt-4o", "openrouter", { apiKey: ctx.config.openRouterApiKey });
   const handle = await batch.submit(requests);
-
-  // Store metadata for resume
-  await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "batch-metadata"), {
-    requestCount: requests.length,
-    requestIds: requests.map(r => r.id),
-  });
 
   // Return suspended result - persist handle.refs for multi-batch fan-in
   return {
     suspended: true,
     state: {
       batchId: handle.id,
-      submittedAt: new Date().toISOString(),
-      pollInterval: 60000,      // Check every 60 seconds
-      maxWaitTime: 3600000,     // Max 1 hour
       metadata: {
         provider: handle.provider,
         requestCount: requests.length,
@@ -135,7 +98,7 @@ interface SimpleSuspendedResult {
     metadata?: Record<string, unknown>;  // Custom data
   };
 
-  pollConfig?: {             // Optional (v0.11+): derived automatically from `state` when omitted
+  pollConfig?: {             // Optional. Defaults to a 30s interval and a 24h maximum wait
     pollInterval: number;    // Milliseconds
     maxWaitTime: number;     // Milliseconds
     nextPollAt: Date;        // First poll time
@@ -145,7 +108,7 @@ interface SimpleSuspendedResult {
 }
 ```
 
-As of v0.11, `pollConfig` is entirely optional and derived from `state` (falling back to a 30s poll interval / 24h max wait) -- `state.batchId` is the only field you must actually compute yourself. `state.submittedAt` / `pollInterval` / `maxWaitTime` are deprecated in favour of `pollConfig`; `defineStage()` still back-fills them for an async-batch `checkCompletion`, so they go away with that mode, not before. The pre-1.0 `state.apiKey` field is gone: inject credentials through `BatchOptions.apiKey` or a `providerResolver` instead of persisting them in the stage row.
+`state.batchId` is required. Set `pollConfig` to control scheduling and preserve `state.metadata.batchRefs` for the batch helper. Supply credentials through `BatchOptions.apiKey` or a `providerResolver`. Keep them out of persisted stage state.
 
 ## Check Completion Function
 
@@ -157,7 +120,7 @@ async checkCompletion(suspendedState, ctx) {
   const { batchId, metadata } = suspendedState;
 
   // ctx.ai is the same stage-scoped helper execute() saw
-  const batch = ctx.ai.batch(ctx.config.model, metadata?.provider as "anthropic");
+  const batch = ctx.ai.batch("claude-sonnet-4-20250514", "anthropic");
 
   // Check batch status
   const status = await batch.getStatus(batchId, metadata);
@@ -192,13 +155,13 @@ async checkCompletion(suspendedState, ctx) {
   // ===================
   // Completed
   // ===================
-  // Get results (pass metadata containing batchRefs for fan-in, and re-supply schemas for validation)
+  // Rebuild schemas using the same sequential IDs used at submission.
+  const count = z.number().int().nonnegative().parse(metadata?.requestCount);
   const results = await batch.getResults(batchId, {
     ...metadata,
-    schemas: {
-      // Re-supply schemas by requestId because Zod schemas cannot round-trip JSON persistence
-      ...Object.fromEntries(requests.map(r => [r.id, ItemResultSchema])),
-    },
+    schemas: Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`item-${i}`, ItemResultSchema]),
+    ),
   });
 
   // Process results (res.validated is true when schema was re-supplied and validated)
@@ -213,9 +176,6 @@ async checkCompletion(suspendedState, ctx) {
   // Calculate metrics
   const totalInputTokens = results.reduce((sum, r) => sum + r.inputTokens, 0);
   const totalOutputTokens = results.reduce((sum, r) => sum + r.outputTokens, 0);
-
-  // Cache results for potential resume
-  await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "batch-result"), { items: processedResults });
 
   // Return completed result
   return {
@@ -266,7 +226,7 @@ interface CheckCompletionContext<TConfig> {
 }
 ```
 
-`step`, `ai` and `aiLogger` are **required** since 1.0. A hand-built context (a custom host, a unit test calling `stage.checkCompletion(state, ctx)` directly) must provide them: `createStepApi()` from `@bratsos/workflow-engine/kernel` builds a ledger-less step API, and `createMockAIHelperFactory()` from `/testing` supplies the mock helper. Accessing `ctx.ai` on a kernel built without `services` throws `AIServicesNotConfiguredError`.
+`step`, `ai` and `aiLogger` are **required**. A hand-built context (a custom host, a unit test calling `stage.checkCompletion(state, ctx)` directly) must provide them: `createStepApi()` from `@bratsos/workflow-engine/kernel` builds a ledger-less step API, and `createMockAIHelperFactory()` from `/testing` supplies the mock helper. Accessing `ctx.ai` on a kernel built without `services` throws `AIServicesNotConfiguredError`.
 
 ## Complete Example: Batch Embedding Stage
 
@@ -288,19 +248,10 @@ const batchEmbeddingStage = defineStage({
     }),
     config: z.object({
       model: z.string().default("text-embedding-004"),
-      batchSize: z.number().default(100),
     }),
   },
 
   async execute(ctx) {
-    // Handle resume
-    if (ctx.resumeState) {
-      const cached = await ctx.storage.load<{ embeddings: any[] }>("embeddings");
-      if (cached) {
-        return { output: { embeddings: cached.embeddings, totalTokens: 0 } };
-      }
-    }
-
     // Get texts to embed
     const extraction = ctx.require("data-extraction");
     const texts = extraction.sections.map((s, i) => ({
@@ -324,9 +275,6 @@ const batchEmbeddingStage = defineStage({
       suspended: true,
       state: {
         batchId: handle.id,
-        submittedAt: new Date().toISOString(),
-        pollInterval: 30000,
-        maxWaitTime: 1800000,  // 30 minutes
         metadata: {
           provider: handle.provider,
           textCount: texts.length,
@@ -367,9 +315,6 @@ const batchEmbeddingStage = defineStage({
 
     const totalTokens = results.reduce((sum, r) => sum + r.inputTokens, 0);
 
-    // Cache for resume
-    await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "embeddings"), { embeddings });
-
     await ctx.log("INFO", `Generated ${embeddings.length} embeddings`);
 
     return {
@@ -388,9 +333,9 @@ const batchEmbeddingStage = defineStage({
 
 Batch processing runs through the AI SDK provider batch interfaces or directly through OpenRouter's Batch API. Supported providers are `"google"`, `"anthropic"`, `"openai"`, and `"openrouter"`.
 
-Check batch capability with `getModel(key).supportsAsyncBatch` (the 0.13 `modelSupportsBatch` helper is gone). Batch pricing is model-specific (not a flat 50% discount) and is loaded into `batchInputCostPerMillion` / `batchOutputCostPerMillion` in the model catalog; `workflow-engine-sync` now emits those absolute prices (applying the native vendor discount to the model's own prices when the catalog has no `:batch` sibling) instead of the 0.13 `batchDiscountPercent` field, which the codemod flags. A hand-written `batchDiscountPercent` is still honoured on a native transport.
+Check `getModel(key).supportsAsyncBatch`. Batch pricing varies by model. The catalog supplies `batchInputCostPerMillion` and `batchOutputCostPerMillion`. For models with no `:batch` sibling, `workflow-engine-sync` derives batch prices using the native provider's discount.
 
-**Which transport a batch runs on** is resolved in this order: the call's `batch.provider` first, then the model's registry field `batchProvider` (`"openrouter" | "google" | "anthropic" | "openai"`), then the slug's native vendor, then OpenRouter. A model that names `batchProvider: "openrouter"` is batched there even without a catalog `:batch` row. When the vendor SDK is not installed (`@ai-sdk/anthropic` / `@ai-sdk/openai` are optional peers), or its release exposes no batch seam the engine can drive (`NotBatchCapableError`), and OpenRouter can batch the model, automatic fallback carries the client options. With a provider policy, fallback accepts an unset `baseURL` or `https://openrouter.ai/api/v1`, ignoring host case and trailing slashes. Both vendor batch seams are supported: the per-model methods of earlier releases and `provider.experimental_batch()` of current ones. A batch is polled and collected through the transport its stored refs name, so changing `batchProvider` while a batch is in flight does not strand the run.
+**Which transport a batch runs on** is resolved in this order: the call's `batch.provider` first, then the model's registry field `batchProvider` (`"openrouter" | "google" | "anthropic" | "openai"`), then the slug's native vendor, then OpenRouter. A model that names `batchProvider: "openrouter"` is batched there even without a catalog `:batch` row. When the vendor SDK is not installed (`@ai-sdk/anthropic` / `@ai-sdk/openai` are optional peers), or its release exposes no batch seam the engine can drive (`NotBatchCapableError`), and OpenRouter can batch the model, automatic fallback carries the client options. With a provider policy, fallback accepts an unset `baseURL` or `https://openrouter.ai/api/v1`, ignoring host case and trailing slashes. The engine supports batch methods on the model and `provider.experimental_batch()`. A batch is polled and collected through the transport its stored refs name, so changing `batchProvider` while a batch is in flight does not strand the run.
 
 **Batch discounts do not compound with cache discounts, and the engine never treats them as if they did.** `calculateBatchCost` applies exactly one adjustment to the base price — the vendor's documented percentage on a native transport (`batchDiscountPercent`, when present), or the absolute `":batch"` catalog price on the OpenRouter transport — never both, and the engine models no cached-token bucket at all. That matters because two providers document the opposite of the naive model: Vertex states that "the discounts for cache and batch don't stack; the 90% cache hit discount takes precedence over the batch discount", and the Gemini Developer API bills a `cached_content` hit at context-caching rates rather than batch rates. The engine has no Vertex transport, so the Vertex rule does not apply to it directly; on Google batches that do hit the implicit cache the engine's flat 50% **overstates** cost for the cached tokens (the provider charges 10% of base for them, not 50%). OpenRouter documents a second asymmetry: non-token components — web search, prompt caching — are not discounted at all. Treat the engine's batch figure as an estimate; where a provider reports a cost, `resolveCost` prefers the reported number.
 
@@ -463,7 +408,7 @@ Creating a batch is a non-idempotent external call. If the worker dies after the
 
 On the two recoverable transports the replay adopts the existing batch and continues polling it; nothing is submitted twice. A partition the crashed worker never reached is simply created, so a crash halfway through a fan-out costs nothing.
 
-On the two that are not recoverable the engine **stops** rather than paying twice: the reclaimed submit throws `BatchNotAdoptableError` (exported from the root entry), naming the transport and the external key so you can look for the batch the dead worker created. This is a deliberate behaviour change in 1.0.0-alpha.9 — earlier versions silently created and billed a second batch. To restore the old behaviour for a specific map, say so:
+On the two that are not recoverable the engine **stops** rather than paying twice: the reclaimed submit throws `BatchNotAdoptableError` (exported from the root entry), naming the transport and the external key so you can look for the batch the dead worker created. To allow a replacement submission for one map, choose `onReclaim: "resubmit"`. This can incur a second charge.
 
 ```typescript
 await ctx.step.ai.map("extract", items, {
@@ -477,7 +422,7 @@ The adoption search itself is a plain list call over the provider's HTTP API usi
 
 ### Cancelling a run: who cancels the provider batch
 
-`run.cancel` cancels the provider batches a run created (OpenAI, Anthropic and Gemini; OpenRouter has no cancel call), after the cancel commits. For `ctx.step.ai.map` it finds them in the `${id}:submit` step. A legacy `defineAsyncBatchStage` stage keeps its handle in `suspendedState`, whose shape the stage owns, so the engine can identify only what the stage persisted where this reference documents it: `suspendedState.metadata.batchRefs` (`handle.refs`, as in the examples above). Refs found there are cancelled with the rest and reported in `result.batches`; a stage that keeps its handle anywhere else (only `batchId`, or refs in `ctx.storage`) owns its provider cancel:
+`run.cancel` cancels the provider batches a run created (OpenAI, Anthropic and Gemini; OpenRouter has no cancel call), after the cancel commits. For `ctx.step.ai.map` it finds them in the `${id}:submit` step. An async-batch stage keeps its handle in `suspendedState`, whose shape the stage owns, so the engine can identify only what the stage persisted where this reference documents it: `suspendedState.metadata.batchRefs` (`handle.refs`, as in the examples above). Refs found there are cancelled with the rest and reported in `result.batches`; a stage that keeps its handle anywhere else (only `batchId`, or refs in `ctx.storage`) owns its provider cancel:
 
 ```typescript
 // e.g. from the code that dispatches run.cancel, or a hook of yours
@@ -485,9 +430,9 @@ const batch = ai.batch(modelKey, provider, options);
 await batch.cancel(state.batchId, state.metadata); // metadata carries batchRefs
 ```
 
-The run ends `CANCELLED` whatever the provider answers. Each batch is reported as `cancelled`, `already-terminal`, `unsupported`, `unavailable`, `failed`, `unrecorded` (a submit step holds no handle, or another execution holds its 5-minute lease even when its row lists the batch: repeat `run.cancel` after the lease expires), `unverified` (the engine cannot prove it created the handle) or `held` (another `run.cancel` sweep holds the submit step, possibly one that stopped while holding it, until `heldUntil`: repeat `run.cancel` after then), and a batch that may still be running is logged as a WARN on the run. Repeating `run.cancel` on the `CANCELLED` run (it answers `cancelled: false`) retries every cancel that did not take effect. A process with no credentials for the provider reports the batch as `unavailable`: set `services.batchModels` on the kernel, or dispatch the cancel from a process that has them. A `run.redrive` re-runs a legacy stage from its start, so it submits a new batch and never waits on the cancelled one.
+The run ends `CANCELLED` whatever the provider answers. Each batch is reported as `cancelled`, `already-terminal`, `unsupported`, `unavailable`, `failed`, `unrecorded` (a submit step holds no handle, or another execution holds its 5-minute lease even when its row lists the batch: repeat `run.cancel` after the lease expires), `unverified` (the engine cannot prove it created the handle) or `held` (another `run.cancel` sweep holds the submit step, possibly one that stopped while holding it, until `heldUntil`: repeat `run.cancel` after then), and a batch that may still be running is logged as a WARN on the run. Repeating `run.cancel` on the `CANCELLED` run (it answers `cancelled: false`) retries every cancel that did not take effect. A process with no credentials for the provider reports the batch as `unavailable`: set `services.batchModels` on the kernel, or dispatch the cancel from a process that has them. A `run.redrive` re-runs an async-batch stage from its start, so it submits a new batch and never waits on the cancelled one.
 
-For `ctx.step.ai.map`, when the engine has cancelled every batch of a `${id}:submit` row (or found each one already cancelled) it tombstones the stored submit record and re-opens the row, so the redriven stage creates a new batch on every transport, with no `batch.onReclaim` and no adoption search; the new batch's poll and collect steps are `${id}:poll.1` and `${id}:collect.1`, so rows the cancelled batch left behind are not replayed. Rolling deploys: a worker on an older release does not see the tombstone and adopts the cancelled batch while the provider still lists it, so every process that executes or polls jobs must run this release before relying on `run.cancel` followed by `run.redrive` for runs with provider batches. A batch that was not confirmed cancelled keeps today's behaviour: the live batch is waited on, and a transport that cannot adopt refuses with `BatchNotAdoptableError`. `run.cancel` waits at most 60 seconds for providers (30 seconds per batch; `batchCancelTimeouts` tunes both) and reports a batch it did not reach as `failed`. The sweep records on the submit row that a cancel may be sent (`cancelIntent`) before each request leaves the process, and a batch whose answer is unknown (an error, a timeout, a sweep that died) stays in it: a repeated `run.cancel` or the redriven step sends the cancel again first and goes on from the answer (cancelled batches are replaced on any transport, ended ones collected); when it cannot be completed the step fails retryably with a WARN. A sweep that died before it sent anything leaves only its fence, and the stage continues on the recorded batches. A batch an execution of the submit step created and lost (another execution recorded the step first) is recorded as owed a cancel (`cancelOwed`) before the cancel is sent, and stays there until the provider answers: the next `run.cancel`, a `run.redrive`, the step's next execution and, on a completed row (or a failed one with no retry left), the stage's next replay of the step (every poll and collect) each complete it. A replay retries a failing owed cancel on a backoff recorded on the row (`cancelRetry`: 1 minute, doubling to at most 1 hour) and warns only when the kind of failure changes; the step's own execution, `run.cancel` and `run.redrive` send at once. A provider with no cancel call (OpenRouter) is settled once into `noCancelBatchIds`, with one WARN. To find a batch at the provider without its id: OpenAI lists batches with `metadata.workflow_engine_external_key`, Gemini with `displayName` set to the external key (match it client-side in either list); Anthropic and OpenRouter store no key, so match running batches by creation time and request count (Anthropic batches expire 24 hours after creation; OpenRouter has no cancel). Left: an id recorded after the stage's last replay by a process that then stops; unless the run is redriven, the batch runs until it ends, named by id in `cancelOwed` and by external key in the stage's lost-step WARN. A `run.redrive` from the start that deletes a submit row a sweep held, or on which a cancel was recorded, sends those cancels after its commit and reports them in `RunRedriveResult.batches`; a sweep that finds its row deleted sends the cancel with no record. WARNs about a batch are written on the run, and advise repeating `run.cancel` only while the run is still `CANCELLED`.
+For `ctx.step.ai.map`, when the engine has cancelled every batch of a `${id}:submit` row (or found each one already cancelled) it tombstones the stored submit record and re-opens the row, so the redriven stage creates a new batch on every transport, with no `batch.onReclaim` and no adoption search; the new batch's poll and collect steps are `${id}:poll.1` and `${id}:collect.1`, so rows the cancelled batch left behind are not replayed. If cancellation is unconfirmed, a replay can wait on a live batch. A transport unable to adopt it throws `BatchNotAdoptableError`. `run.cancel` waits at most 60 seconds for providers (30 seconds per batch; `batchCancelTimeouts` tunes both) and reports a batch it did not reach as `failed`. The sweep records on the submit row that a cancel may be sent (`cancelIntent`) before each request leaves the process, and a batch whose answer is unknown (an error, a timeout, a sweep that died) stays in it: a repeated `run.cancel` or the redriven step sends the cancel again first and goes on from the answer (cancelled batches are replaced on any transport, ended ones collected); when it cannot be completed the step fails retryably with a WARN. A sweep that died before it sent anything leaves only its fence, and the stage continues on the recorded batches. A batch an execution of the submit step created and lost (another execution recorded the step first) is recorded as owed a cancel (`cancelOwed`) before the cancel is sent, and stays there until the provider answers: the next `run.cancel`, a `run.redrive`, the step's next execution and, on a completed row (or a failed one with no retry left), the stage's next replay of the step (every poll and collect) each complete it. A replay retries a failing owed cancel on a backoff recorded on the row (`cancelRetry`: 1 minute, doubling to at most 1 hour) and warns only when the kind of failure changes; the step's own execution, `run.cancel` and `run.redrive` send at once. A provider with no cancel call (OpenRouter) is settled once into `noCancelBatchIds`, with one WARN. To find a batch at the provider without its id: OpenAI lists batches with `metadata.workflow_engine_external_key`, Gemini with `displayName` set to the external key (match it client-side in either list); Anthropic and OpenRouter store no key, so match running batches by creation time and request count (Anthropic batches expire 24 hours after creation; OpenRouter has no cancel). Left: an id recorded after the stage's last replay by a process that then stops; unless the run is redriven, the batch runs until it ends, named by id in `cancelOwed` and by external key in the stage's lost-step WARN. A `run.redrive` from the start that deletes a submit row a sweep held, or on which a cancel was recorded, sends those cancels after its commit and reports them in `RunRedriveResult.batches`; a sweep that finds its row deleted sends the cancel with no record. WARNs about a batch are written on the run, and advise repeating `run.cancel` only while the run is still `CANCELLED`.
 
 ### Provider Resolution & Auto-Detection
 
@@ -539,29 +484,15 @@ pollConfig: {
 
 ### Timeout Handling
 
-**As of v0.11, `maxWaitTime` is actually enforced** -- before v0.11 it was accepted but silently ignored, so a suspended stage would poll forever regardless of the value you set. If any of your stages relied on that (an implicit "poll forever"), they will now time out and fail once `maxWaitTime` elapses; audit values that were set low "because it didn't matter."
-
-The manual check below inside `checkCompletion` is now belt-and-suspenders rather than the only enforcement (note: OpenRouter batch does not support remote cancellation). A stage that fails terminally from the poll path (a `checkCompletion` error, a wait past its deadline) also finalises its `job_queue` row as `FAILED` rather than leaving it `SUSPENDED`:
-
-```typescript
-// In checkCompletion, check for timeout
-const startTime = new Date(state.submittedAt).getTime();
-const elapsed = Date.now() - startTime;
-
-if (elapsed > state.maxWaitTime) {
-  return {
-    ready: false,
-    error: `Batch timeout after ${elapsed}ms`,
-  };
-}
-```
+Set `pollConfig.maxWaitTime` to the maximum acceptable wait in milliseconds. The poller enforces the deadline. A terminal polling failure marks the stage and its queue job `FAILED`. A local timeout does not guarantee that the provider stopped processing the batch.
 
 ### Partial Failures
 
 Handle individual request failures gracefully:
 
 ```typescript
-const results = await batch.getResults(batchId);
+// Text results. For structured output also supply schemas keyed by request ID.
+const results = await batch.getResults(state.batchId, state.metadata);
 
 const succeeded = results.filter(r => r.status === "succeeded");
 const failed = results.filter(r => r.status === "failed");
@@ -607,32 +538,9 @@ async checkCompletion(state, ctx) {
 
 ## Storage Patterns
 
-### Caching Results
+Return `{ ready: true, output }` from `checkCompletion`. The engine saves the stage output. Caching that same output separately adds a write and can leave stale data on a retry. Store only the information needed for polling in `state.metadata`. For example, sequential request IDs can be reconstructed from a count. Keep `batchRefs` there even for a single provider batch.
 
-```typescript
-// In checkCompletion, cache before returning
-await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "batch-results"), processedResults);
-
-// In execute resume path
-if (ctx.resumeState) {
-  const cached = await ctx.storage.load(ctx.storage.getStageKey(ctx.stageId, "batch-results"));
-  if (cached) return { output: cached };
-}
-```
-
-### Storing Metadata
-
-```typescript
-// Save metadata during submission
-await ctx.storage.save(ctx.storage.getStageKey(ctx.stageId, "batch-metadata"), {
-  requestCount: requests.length,
-  requestIds: requests.map(r => r.id),
-  customData: { ... },
-});
-
-// Retrieve in checkCompletion
-const metadata = await ctx.storage.load(ctx.storage.getStageKey(ctx.stageId, "batch-metadata"));
-```
+For an independent artifact needed by another consumer, save it once to a shared blob store and return its key. Avoid reloading the artifact on every pending poll. Retrieve it when you need to process the completed batch.
 
 ## Inspecting a Batch Outside a Stage
 

@@ -16,9 +16,11 @@ When upgrading the packages, follow this process to check for breaking changes, 
 ### Step 1: Detect Your Version Delta
 Compare your currently installed version (check `package.json` in your node modules or use `npm list @bratsos/workflow-engine`) with the target upgrade version.
 * Migration guides are published for **minor and major version bumps** (e.g. `0.7` to `0.8`, `0.13` to `1.0`).
-* Patch releases (e.g. `0.10.1` to `0.10.2`) only contain bug fixes and do not require code changes or database migrations.
-* The 1.0 alphas are one guide: `1.0.0-alpha.x` → `1.0.0-alpha.y` upgrades are covered by the database checklist in the 0.13 → 1.0 guide, which is kept current with every alpha (each statement is idempotent, so re-running it is safe).
-* `npx workflow-engine-codemod --from <version>` flags the removed APIs in your code with a pointer to the relevant guide.
+* For patch releases, check the target package and changelog for any feature-specific changes.
+* For upgrades between 1.0 alphas, check the [alpha changes](./migrate-0.13-to-1.0.md#upgrading-from-an-earlier-10-alpha) and [database checklist](./migrate-0.13-to-1.0.md#database-checklist). Compare the actual schema and migration history. Apply only missing steps.
+* When the target package ships `sql/ordered-read-indexes.sql`, follow [ordered read indexes](./migrate-0.13-to-1.0.md#ordered-read-indexes) for the index replacements, deployment order and rollback.
+* For workflow retry, lease and concurrency settings, see [job runtime controls](./job-runtime-controls.md).
+* `npx workflow-engine-codemod --from <version>` flags removed APIs and points to the relevant guide.
 
 ### Step 2: Build the Ordered Migration Chain
 If you are upgrading across multiple minor versions (e.g., `0.7.0` to `0.10.0`), you must apply the migration guides **sequentially**:
@@ -27,7 +29,7 @@ If you are upgrading across multiple minor versions (e.g., `0.7.0` to `0.10.0`),
 3. Apply the `0.9` to `0.10` migration.
 
 ### Step 3: Run Database Migrations
-If a version bump introduces a database schema change (like adding a table or modifying columns):
+For Prisma 6 and 7, follow the version guide and review the generated changes in a local development database.
 1. Update your `prisma/schema.prisma` file with the new models.
 2. Generate and apply the migration locally:
    ```bash

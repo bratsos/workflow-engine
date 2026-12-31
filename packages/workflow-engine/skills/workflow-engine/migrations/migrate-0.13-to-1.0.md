@@ -6,6 +6,8 @@
 
 The first real-world runs of the 1.0 alphas also found and fixed behaviour that 0.13 code may rely on: batch results are now validated and repaired, realtime map retries run in-process, and hosts flush the outbox on `stop()`. See "Behaviour changes".
 
+For releases shipping `sql/ordered-read-indexes.sql`, review the [ordered read indexes](#ordered-read-indexes) after the table and column changes.
+
 ## Does this affect you?
 
 - **Every consumer** — apply the database checklist and update the peer dependencies. If you construct a `StageContext` by hand (custom host, unit tests calling `stage.execute(ctx)` directly) read "Hand-built contexts".
@@ -17,6 +19,9 @@ The first real-world runs of the 1.0 alphas also found and fixed behaviour that 
 
 ## Upgrading from an earlier 1.0 alpha
 
+- **Signal wake claims (1.0.0-alpha.21).** Finish upgrading hosts before relying on an explicit `job.execute` rerun to release wake claims when it clears the ledger. A reset on an older host can suppress a second wake if both signal rows have identical completion time, creation time, sequence and attempt.
+- **Wait deadlines (1.0.0-alpha.22).** Upgrade every worker and signal dispatcher before setting `onTimeout` on a wait. Earlier releases ignore the option. Keep the timeout policy stable for recorded waits. This requires no schema change.
+
 For `1.0.0-alpha.23` and remote host `0.3.0-alpha.10`, the built-in adapters require no new database migration. Check the following when upgrading custom integrations.
 
 - **Job queues and decorators.** Pass the optional `jobIds` to `cancelByRun(workflowRunId, jobIds)` and restrict the write to those IDs. An empty list matches nothing. Assign fresh IDs when replacing jobs. After `defer` refunds an attempt, advance `startedAt` on the next claim even within the same millisecond. A fenced defer for a deleted job returns `"superseded"`. Run `jobQueueConformanceSuite`.
@@ -26,7 +31,7 @@ For `1.0.0-alpha.23` and remote host `0.3.0-alpha.10`, the built-in adapters req
 
 ## Database checklist
 
-Verified against `git diff` of the package's `prisma/schema.prisma` between 0.13.0 and 1.0.0, plus every column the 1.0 Prisma adapters write. Apply in order; every statement is idempotent on Postgres (`IF NOT EXISTS`).
+Compare the target package’s schema with the database and migration history. Apply only missing changes in order. Some statements assume a particular starting schema or require a data cleanup first. Check each definition even when the SQL uses `IF NOT EXISTS`.
 
 On Prisma 8, merge the engine models into `prisma/contract.prisma` and run `npx prisma contract emit`. Apply changes with `npx prisma db update` or your existing migration workflow. With Prisma 8.0.1, use the [rendered contract](../references/05-persistence-setup.md#prisma-8) for your database. It specifies the descending indexes directly. Only the pinned PostgreSQL release candidate requires reapplying `mixed-order-indexes.sql` when a migration recreates one of those indexes.
 
@@ -52,7 +57,7 @@ On Prisma 8, merge the engine models into `prisma/contract.prisma` and run `npx 
     updatedAt      DateTime  @updatedAt
 
     @@unique([stageRecordId, stepId])
-    @@index([stageRecordId])
+    @@index([stageRecordId, seq])
     @@map("workflow_steps")
   }
   ```
@@ -82,8 +87,8 @@ On Prisma 8, merge the engine models into `prisma/contract.prisma` and run `npx 
   );
   CREATE UNIQUE INDEX IF NOT EXISTS "workflow_steps_stageRecordId_stepId_key"
     ON "workflow_steps"("stageRecordId", "stepId");
-  CREATE INDEX IF NOT EXISTS "workflow_steps_stageRecordId_idx"
-    ON "workflow_steps"("stageRecordId");
+  CREATE INDEX IF NOT EXISTS "workflow_steps_stageRecordId_seq_idx"
+    ON "workflow_steps"("stageRecordId", "seq");
   ```
 
   `stageRecordId` is the `WorkflowStage.id` of the stage execution. The foreign key cascades: deleting a stage record — or the run above it, through `workflow_stages`' own cascade — removes its ledger rows with it, so a run deleted by hand or by `run.purge` leaves no orphans in `workflow_steps`. The kernel still clears the ledger explicitly (`StepLedger.clear` / `clearExcept` on a rerun, and `run.purge` before it deletes the run) because the `StepLedger` port is pluggable and a non-Prisma ledger has no cascade to rely on. **If you created `workflow_steps` from an earlier 1.0 alpha, add the constraint** (rows whose stage record no longer exists must be deleted first, or the `ADD CONSTRAINT` fails its validation):
@@ -330,9 +335,8 @@ On Prisma 8, merge the engine models into `prisma/contract.prisma` and run `npx 
   -- workflow; the second is the narrow stand-in for the (status) index the
   -- list orderings replaced (a status count runs index-only off it) and
   -- narrows the version-filtered claim. Neither covers `run.listVersions`,
-  -- which plans a parallel sequential scan regardless: it passes no status
-  -- filter, and its aggregate asks for a MIN("createdAt") no index here
-  -- carries.
+  -- which can scan history because it has no status filter and its
+  -- aggregate asks for MIN("createdAt").
   CREATE INDEX CONCURRENTLY IF NOT EXISTS "workflow_runs_definitionVersion_idx"
     ON "workflow_runs" ("definitionVersion");
   CREATE INDEX CONCURRENTLY IF NOT EXISTS "workflow_runs_status_workflowId_definitionVersion_idx"
@@ -584,6 +588,23 @@ the optional last argument of `completeIdempotencyKey` and
 in-progress row whose `createdAt` equals it. `completeIdempotencyKey` must not
 create a row: a key erased with its run stays erased.
 
+### Ordered read indexes
+
+Apply this step when moving to a package that includes `sql/ordered-read-indexes.sql`, including an upgrade between 1.0 alphas. The indexes improve read performance. They require no row conversion and can coexist with the earlier indexes and workers. This compatibility applies to the index additions only. Follow the separate worker and schema requirements for outbox delivery, retention and erasure.
+
+| Table | Earlier index columns | Target index columns |
+| --- | --- | --- |
+| `workflow_stages` | `status` | `status, nextPollAt` |
+| `workflow_steps` | `stageRecordId` | `stageRecordId, seq` |
+| `workflow_logs` | `workflowRunId` | `workflowRunId, createdAt, id` |
+| `workflow_annotations` | `workflowRunId, createdAt` | `workflowRunId, createdAt, id` |
+
+1. **Compare definitions.** After the table and column changes, inspect the actual indexes. Match columns in order, directions, predicates and uniqueness. SQLite generators can append suffixes. Skip equivalent definitions, including the step index if you created it above. Resolve a conflicting name before proceeding. `IF NOT EXISTS` skips an index with that name even when its definition differs.
+2. **Build before dropping.** Update the project schema or contract and record the missing definitions in migration history. Use the packaged `sql/ordered-read-indexes.sql` as the additive SQL. Split any generated drops into a later change. On busy PostgreSQL tables, change each build to `CREATE INDEX CONCURRENTLY`, run statements individually outside a transaction and verify validity after each build. On SQLite, close all clients, migrate the file offline and reopen with the same Prisma major.
+3. **Check retention.** For age purge, include `workflow_runs_purge_idx` from the target package’s `sql/retention-indexes.postgresql.sql` or `sql/retention-indexes.sqlite.sql`. Verify its predicate includes only terminal statuses. Preserve the eligibility triggers and partial indexes through table rebuilds. For targeted erasure and pruning follow the full retention procedure above.
+4. **Verify before retiring indexes.** Refresh statistics after bulk loading. Compare read plans and write cost with representative traffic. Retire only redundant shorter indexes after checking for consumers or hints that refer to them by name. Keep the separate `workflow_stages(nextPollAt)` index, unique constraints and named outbox indexes. Evaluate optional prefix and metadata indexes independently using [the performance reference](../references/17-database-performance.md#query-indexes).
+5. **Roll back safely.** The added read indexes can stay during an application rollback. If reverting the index change, restore and verify any retired index first. Remove only additions from this change after checking dependencies.
+
 ### Custom port implementations
 
 - [ ] **Custom `JobQueue` / `JobTransport` implementation?** The port changed in
@@ -669,6 +690,9 @@ create a row: a key erased with its run stays erased.
 - [ ] **Check the delegates on your `PrismaClient`.** `EnginePrismaClient` requires `workflowRun`, `workflowStage`, `workflowStep`, `workflowLog`, `workflowArtifact`, `workflowAnnotation`, `aICall`, `jobQueue`, `outboxEvent` and `idempotencyKey`; `workflowDefinition` is optional (its absence turns definition versioning off), and `$transaction`, `$queryRaw`, `$queryRawUnsafe` and `$executeRaw` are optional with guarded fallbacks. A wall of `PrismaClient is not assignable to EnginePrismaClient` errors means one of the required delegates is missing from your schema (in 1.0 almost always `workflowStep`) — add the model and regenerate the client. `createPrismaBlobStore` needs only `workflowBlob`.
 
 ## Required code changes
+
+- [ ] **Run metadata.** Move `run.create` metadata to `annotations`. The command no longer accepts `metadata`. The engine presents existing metadata as virtual `legacy.metadata.*` keys until it finds any stored key with this prefix for the run. If you backfill, write the complete set per run atomically. See the [annotation migration](migrate-0.7-to-0.8.md).
+- [ ] **Redrive.** Replace `run.rerunFrom` with `run.redrive` and `from: { kind: "stage", stageId }`. Read `supersededStages` in place of `deletedStages`. Check policies for cancelled runs and explicit re-pinning via `definitionVersion: "latest"`. The console authorizes the `run.rerun` action and dispatches the `run.redrive` command. Check both layers if your application restricts commands.
 
 - [ ] **Remove the APIs that were deprecated for 1.0.**
 
@@ -774,9 +798,9 @@ create a row: a key erased with its run stays erased.
 
 - [ ] **`AIStreamResult.rawResult` is `undefined`** when the stream came from an adapter. Guard before reading it.
 
-## `defineAsyncBatchStage` → `ctx.step.ai.map`
+## Adopting durable batches
 
-`defineAsyncBatchStage` is not exported any more. The replacement is one linear stage body; the full before/after is in `12-durable-steps.md` ("Migrating an async-batch stage to steps").
+Replace the removed `defineAsyncBatchStage` export with `ctx.step.ai.map` inside `defineStage`. Configure a step ledger and AI logger on the kernel. Keep a worker serving the original definition until its suspended runs finish.
 
 ```typescript
 // Before (0.13)
@@ -815,7 +839,7 @@ const extract = defineStage({
 });
 ```
 
-What changes: submit happens exactly once (`${id}:submit` step), polling is a stored-deadline wait (`${id}:poll`), results are validated against `schema` and repaired realtime when they do not validate, a crash between submit and collect resumes from the ledger, and small inputs run realtime through the same code. Every `ctx.step.*` id must be stable and unique within the stage; derive `itemId` from data.
+The `${id}:submit` step records the provider handle for replay. A crash before recording it requires provider adoption or an explicit retry policy that may incur duplicate charges. The `${id}:poll` step uses a stored deadline. Collection validates results against `schema` and repairs invalid items in realtime. Small inputs run in realtime through the same code. Derive `itemId` from data so every step ID stays stable and unique within the stage.
 
 ## Adapters
 

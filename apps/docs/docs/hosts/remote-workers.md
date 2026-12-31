@@ -89,7 +89,7 @@ const worker = createActivityWorker({
   registry: new Map([["heavy-transcode", transcodeStage]]),
   transport,
 
-  // Optional (v0.11+)
+  // Optional
   onError: (error, { consecutiveFailures }) => {
     // Called when the poll/execute loop encounters errors (e.g. auth, lease fencing)
     console.error(`Worker error: ${error.message}. Consecutive failures: ${consecutiveFailures}`);
@@ -134,7 +134,7 @@ server.listen(3000);
 
 ### Custom broker stores
 
-Starting with `@bratsos/workflow-engine-host-remote@0.3.0-alpha.10`, a custom `BrokerStore` must implement `compareAndSet(taskId, expected, patch)`. The built-in `InMemoryBrokerStore` already supports it.
+A custom `BrokerStore` must implement `compareAndSet(taskId, expected, patch)`. The built-in `InMemoryBrokerStore` already supports it.
 
 - Compare `status` and `leaseToken` plus `leasedAt` when supplied. An explicit `null` must match a stored `null`.
 - Check and apply the patch in one atomic write. Return `true` only if the write succeeded. Return `false` for a missing task or a mismatch. For SQL, use a conditional `UPDATE` and check the affected row count.
@@ -187,16 +187,16 @@ The `ActivityExecutor` route (not the proxy stage) has these limits:
 * **Broker state loss repeats work.** The executor reads the outcome only from the broker. If the broker forgets a task (an in-memory broker restarts), the executor submits it again and the worker runs again, even when the worker already wrote its durable report. Workers behind this route must be safe to repeat.
 * **Reports and run retention.** This route's workers write reports under `remote-activity/<runId>/`, which `run.purge` does not remove; reports can hold outputs, logs and annotations, so delete them with your own retention job, for example by listing `remote-activity/<runId>/` for each id `run.purge` returns. The proxy stage's reports go under its `artifactPrefix`, `workflow-v2/<workflowType>/<runId>/<stageId>/remote/`, inside the run's folder: when workers write to the same blob store the engine uses, `run.purge` deletes them with the run; when they write to separate storage, nothing deletes them, and the same retention job must cover that prefix there.
 
-### Fencing & Cancellation (v0.11+)
+### Fencing & Cancellation
 A heartbeat renews only the worker's current assignment. If a stale poll releases the lease first, the heartbeat returns `{ ok: false, cancel: true }`. The worker lets the activity finish and skips the pending presign and report operations. The broker also rejects reports that arrive after reassignment. The orchestrator's `ctx.abortSignal` does not propagate to the remote activity.
 
 ### Version-Lock Safety
 Bumping `stageCodeVersion` acts as a deploy barrier. If a task was suspended using version `v1` but a worker attempts to fetch it with version `v2`, the broker rejects the lease, preventing code mismatch errors.
 
 ### Failures and retries
-A stage that throws on a worker is reported as a failed outcome carrying the message, as before. When the thrown value carries the `NonRetryableError` brand (a `NonRetryableError`, or what a step's declining `retryIf` throws), the outcome also carries `retryable: false`. Through the `ActivityExecutor` port, the `RemoteExecutor` hands it to `job.execute`, so the job is not retried; a stage input that fails validation with a `NonRetryableError` on the orchestrator is handled the same way. Every other error is retried as before, with the same text.
+A stage that throws on a worker is reported as a failed outcome carrying the message. When the thrown value carries the `NonRetryableError` brand (a `NonRetryableError`, or what a step's declining `retryIf` throws), the outcome also carries `retryable: false`. Through the `ActivityExecutor` port, the `RemoteExecutor` hands it to `job.execute`, so the job is not retried; a stage input that fails validation with a `NonRetryableError` on the orchestrator is handled the same way. Every other error is retried as before, with the same text.
 
-The field is optional on the wire. A report without it (a worker from an earlier release) is retryable, and a broker from an earlier release drops it. A proxy stage built with `defineRemoteStage` fails the run on any failed outcome, retryable or not: its `checkCompletion` returns the failure as `{ error }`, which is terminal, as `remote activity failed` when the message is empty.
+The field is optional on the wire. A report without it is retryable. A proxy stage built with `defineRemoteStage` fails the run on any failed outcome, retryable or not: its `checkCompletion` returns the failure as `{ error }`, which is terminal, as `remote activity failed` when the message is empty.
 
 ### What the worker's stage context carries
 The activity worker builds the stage context by hand, so a stage that runs remotely gets the full `StageContext` contract with these limits:

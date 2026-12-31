@@ -14,12 +14,14 @@ Read the project's `package.json` (and `prisma.config.ts`) before writing any se
 | `@prisma/orm-postgres` and `prisma` 8, a `contract.prisma`, no `@prisma/client` | 8 | `render-contract.mjs postgres` for 8.0.1, `prisma/contract.prisma` for the pinned RC | `fromPrisma8(db)` ([Prisma 8](#prisma-8)) |
 | `@prisma/orm-sqlite` and `prisma` 8, a SQLite `contract.prisma`, no `@prisma/client` | 8 | `render-contract.mjs sqlite` for 8.0.1, `prisma/contract-sqlite.prisma` for the pinned RC | `fromPrisma8(db)` with `{ databaseType: "sqlite" }` |
 
-- If the project has none yet: use **Prisma 7**. Prisma 6 receives only security patches until 2026-11-19 (https://www.prisma.io/docs/orm/release-status).
+- If the project has none yet: use **Prisma 7**.
 - **The standard CI suite pins Prisma 8 release candidates.** For the same setup, use `prisma@8.0.0-rc.29` with `@prisma/orm-postgres@8.0.0-rc.21` or `@prisma/orm-sqlite@8.0.0-rc.21`. The PostgreSQL target needs Node 22.18+/24.11+/26+, TypeScript 5.9+ and PostgreSQL 15+; see the Prisma 8 SQLite section for that target's tested Node floor.
-- **SQLite works on Prisma 6, 7 and 8.** On Prisma 8, `fromPrisma8(db)` reads `contract.target`; pass `{ databaseType: "sqlite" }` to SQLite-aware adapters, with no new option to `fromPrisma8`.
+- **SQLite works on Prisma 6, 7 and 8.** On Prisma 8, `fromPrisma8(db)` reads `contract.target`; pass `{ databaseType: "sqlite" }` to SQLite-aware adapters, without passing a second argument to `fromPrisma8`.
 - **Prisma 6/7 SQLite uses a converted copy of the complete shipped schema.** Use the clean-room converter and exact installs in the [Prisma Setup guide](https://github.com/bratsos/workflow-engine/blob/main/apps/docs/docs/persistence/prisma-setup.md#2-sqlite-setup-prisma-6-7-and-8): Prisma 6.19.3 uses the native client with `connection_limit=1`; Prisma 7.10.1 uses `@prisma/adapter-better-sqlite3`.
 - `npx prisma` without a local `prisma` dependency runs Prisma 8. In a 6 or 7 project, make sure `prisma` is a local dependency before running any `npx prisma` command.
 - Prisma 8 has no `generate`, `migrate dev` or `db push`; do not suggest them there.
+
+For query indexes and plan verification, see [Database performance](17-database-performance.md#query-indexes).
 
 ## ⚠️ Pre-Setup Checklist
 
@@ -27,10 +29,11 @@ Before creating persistence instances, verify your Prisma schema:
 
 - [ ] `WorkflowRun` model exists with `duration` field (not `durationMs`) and a `version` field for optimistic concurrency
 - [ ] `WorkflowStage` model exists with `duration` field (not `durationMs`), `version`, and `attempt` fields
+- [ ] `AICall` includes the cost, attribution, expiry and batch fields, plus the unique `(batchId, requestId)` key
 - [ ] `WorkflowLog` model exists (required for `ctx.log()`)
-- [ ] `WorkflowArtifact` model exists (required for stage outputs)
+- [ ] `WorkflowArtifact` model exists for the Prisma artifact delegate. The kernel writes stage outputs through BlobStore
 - [ ] `WorkflowAnnotation` model exists (required for `kernel.annotations` / `ctx.annotate()`)
-- [ ] `WorkflowStep` model exists (required by `createPrismaStepLedger` / `ctx.step.*`; part of `EnginePrismaClient` since 1.0)
+- [ ] `WorkflowStep` model exists (required by `createPrismaStepLedger` / `ctx.step.*`)
 - [ ] `WorkflowDefinition` model exists, and `WorkflowRun` carries `definitionVersion` / `redriveCount` (optional: the adapter runs without definition versioning when they are absent)
 - [ ] `WorkflowBlob` model exists (only when using `createPrismaBlobStore`)
 - [ ] `JobQueue` model exists (required for job processing) with `@@unique([workflowRunId, stageId])`
@@ -46,7 +49,7 @@ Before creating persistence instances, verify your Prisma schema:
 | `Cannot read properties of undefined (reading 'create')` | Missing `WorkflowLog` model | Add `WorkflowLog` to schema |
 | `Cannot read properties of undefined (reading 'upsert')` | Missing `WorkflowArtifact` model | Add `WorkflowArtifact` to schema |
 | `Unknown argument 'duration'. Did you mean 'durationMs'?` | Wrong field name | Rename `durationMs` to `duration` |
-| `PrismaClient is not assignable to EnginePrismaClient` (a wall of them) | A required delegate is missing, after 1.0 almost always `workflowStep` | Add the model, run `prisma generate` |
+| `PrismaClient is not assignable to EnginePrismaClient` (a wall of them) | A required delegate is missing | Add the model, run `prisma generate` |
 | `near "FOR": syntax error` | Using SQLite without `databaseType: "sqlite"` | Pass `{ databaseType: "sqlite" }` to factory functions |
 
 ## Interfaces Overview
@@ -66,9 +69,9 @@ The workflow engine uses five persistence ports:
 `PersistenceCore` and `WorkflowPersistence` are both exported from `@bratsos/workflow-engine` (and `@bratsos/workflow-engine/persistence`):
 
 - **`PersistenceCore`** -- everything the kernel's handlers/helpers and the host packages actually call. The kernel's `Persistence` port (`@bratsos/workflow-engine/kernel`) derives from `PersistenceCore`, so the kernel's real requirement is visible directly in the type graph.
-- **`WorkflowPersistence`** -- `PersistenceCore` plus a `withTransaction` whose callback receives the full `WorkflowPersistence` surface. Since 1.0 it is nothing more than that: the pre-1.0 `ArtifactPersistence` methods (`saveArtifact`, `loadArtifact`, `saveStageOutput`, ... -- replaced by the `BlobStore` port, see [03-runtime-setup.md](03-runtime-setup.md)) and the eight legacy query methods (`getRunsByStatus`, `claimPendingRun`, `getStageById`, ...) are no longer part of the contract. The built-in adapters still carry them as plain class methods.
+- **`WorkflowPersistence`** -- `PersistenceCore` plus a `withTransaction` whose callback receives the full `WorkflowPersistence` surface. Use the [BlobStore port](03-runtime-setup.md) for stage outputs and artifacts.
 
-**New implementers only need `PersistenceCore`**; a custom adapter is checked by `persistenceConformanceSuite` (see "Conformance suites" below).
+Implement `PersistenceCore` for a custom adapter and verify it with `persistenceConformanceSuite`.
 
 ### PersistenceCore (what the kernel actually calls)
 
@@ -81,18 +84,19 @@ interface PersistenceCore {
   updateRun(id: string, data: UpdateRunInput): Promise<void>;   // version increments on every call, regardless of expectedVersion
   getRun(id: string): Promise<WorkflowRunRecord | null>;
   getRunStatus(id: string): Promise<Status | null>;
-  getStuckRuns(stuckSince: Date): Promise<WorkflowRunRecord[]>;
-  listRunsForPurge(cutoff: Date, statuses: readonly PurgeableRunStatus[], limit: number): Promise<PurgeableRun[]>;   // run.purge: terminal runs finished at or before cutoff, oldest first, with their stage record ids
+  getStuckRuns(stuckSince: Date, options?: { skipWaiting?: boolean }): Promise<WorkflowRunRecord[]>;
+  listRunsForPurge(cutoff: Date, statuses: readonly PurgeableRunStatus[], limit: number, options?: { includeStageRecordIds?: boolean }): Promise<PurgeableRun[]>;   // run.purge: terminal runs finished at or before cutoff, oldest first, with their stage record ids
   deleteRun(id: string, cutoff: Date, statuses: readonly PurgeableRunStatus[]): Promise<boolean>;   // run.purge: the run and what cascades from it (stages, logs, artifacts, annotations, and workflow_steps through the cascade; not outbox_events, which has no foreign key), in one atomic statement and only while the run still matches listRunsForPurge(cutoff, statuses); returns whether it deleted, so a missing id or a reopened run gives false
   claimNextPendingRun(options?: {
     now?: Date;                                                 // the kernel clock's time, written as startedAt/updatedAt
     serves?: readonly ServedDefinition[];                       // definition versions this build serves; omit to claim any run
   }): Promise<WorkflowRunRecord | null>;                        // atomic FOR UPDATE SKIP LOCKED claim
 
-  // Definition versioning (1.0). An adapter with no versioning tables
-  // returns false / null / [] here and ignores `serves`; the engine then
-  // behaves exactly as it did before versioning existed. See
-  // 13-definition-versioning.md.
+  // Optional. Preserve the same claim order and eligibility. Return undefined for single claims.
+  claimPendingRuns?(limit: number, options: { now: Date; serves?: readonly ServedDefinition[] }): Promise<WorkflowRunRecord[] | undefined>;
+
+  // Without definition tables return false / null / [] and ignore serves.
+  // See 13-definition-versioning.md.
   supportsDefinitionVersioning(): boolean;
   ensureDefinitionVersioningDetected?(): Promise<boolean>;   // optional: confirm the answer against the live database once, without a statement that can fail inside a caller's transaction
   insertDefinitionIfAbsent(input: CreateDefinitionInput): Promise<WorkflowDefinitionRecord | null>;
@@ -107,6 +111,8 @@ interface PersistenceCore {
   getActiveWorkStats?(now: Date): Promise<ActiveWorkStats>;
 
   // WorkflowStage operations
+  insertPendingStages?(stages: readonly CreateStageInput[], mode: "create" | "upsert"): Promise<ReadonlySet<string>>;
+  getCompletedStageOutputs?(runId: string): Promise<Pick<WorkflowStageRecord, "stageId" | "outputData">[]>;
   createStage(data: CreateStageInput): Promise<WorkflowStageRecord>;
   upsertStage(data: UpsertStageInput): Promise<WorkflowStageRecord>;
   updateStage(id: string, data: UpdateStageInput): Promise<void>;     // must throw StaleVersionError on expectedVersion mismatch: the poll claims stages with it
@@ -128,7 +134,7 @@ interface PersistenceCore {
 
   // Outbox DLQ operations
   incrementOutboxRetryCount(id: string): Promise<number>;
-  moveOutboxEventToDLQ(id: string): Promise<void>;  // clears a legacy stamp and claim when moving to DLQ
+  moveOutboxEventToDLQ(id: string): Promise<void>;  // clears the publication stamp and claim when moving to DLQ
   replayDLQEvents(maxEvents: number): Promise<number>;  // clears dlqAt, retryCount and any publishedAt
 
   // Outbox operations
@@ -173,7 +179,7 @@ interface PersistenceCore {
 }
 ```
 
-A version mismatch belongs to the worker that declined the job. The kernel releases its idempotency key because a host serving the pinned version can receive the same attempt. To recover a refusal cached by an older host, check `options.canReplay?.(result)` on a completed record. If it returns `false`, atomically replace the exact record you read with an in-progress acquisition. Only the winner returns `"acquired"`. Preserve normal replay when the predicate is absent or returns `true`.
+A version mismatch belongs to the worker that declined the job. The kernel releases its idempotency key because a host serving the pinned version can receive the same attempt. To recover a cached refusal, check `options.canReplay?.(result)` on a completed record. If it returns `false`, atomically replace the exact record you read with an in-progress acquisition. Only the winner returns `"acquired"`. Preserve normal replay when the predicate is absent or returns `true`.
 
 ### WorkflowPersistence (full contract)
 
@@ -201,9 +207,10 @@ interface DequeueResult {
 
 ## JobQueue Interface
 
-`JobQueue` is the same shape as the kernel's `JobTransport` port; the built-in
-adapters satisfy both. The single-job `enqueue` is no longer on the port
-(`enqueueParallel([job])`); the built-in adapters keep it as a plain method.
+`JobQueue` matches the kernel's `JobTransport` port. Pass all jobs for the
+group to `enqueueParallel(jobs)` in one call. Use `enqueueParallel([job])`
+for a single job. The built-in Prisma queue batches inserts and uses
+`createManyAndReturn` where supported.
 
 ```typescript
 interface JobQueue {
@@ -222,7 +229,7 @@ interface JobQueue {
   expireRunawayJobs?(absoluteTimeoutMs: number): Promise<number>;
   expireExplicitDeadlines?(): Promise<number>;
   cancelByRun(workflowRunId: string, jobIds?: readonly string[]): Promise<number>;
-  getJobsByWorkflowRun(workflowRunId: string, options?: { includePayload?: boolean }): Promise<JobRecord[]>;
+  getJobsByWorkflowRun(workflowRunId: string, options?: JobReadOptions): Promise<JobRecord[]>;
   touchJob(jobId: string, leaseMs?: number, fence?: JobAckFence): Promise<void>;
   /** Optional: jobs per active status and the oldest PENDING `createdAt`, for `engine.stats` (active rows only, status-led index). Without it `jobs` is `{ available: false }`. */
   getJobStats?(): Promise<JobQueueStats>;
@@ -254,12 +261,11 @@ Forward `jobIds` through every `cancelByRun` wrapper. Limit the write to pending
   replace any row already queued for a pair it is asked to enqueue, resetting
   `attempt`, `status`, `workerId`, `lockedAt`, `lastError` and `nextPollAt`. Both
   built-in queues do it by deleting the existing rows in the same transaction as
-  the insert (which also collapses duplicates a pre-1.0 schema may already hold);
-  the new row therefore has a new `id`. `run.rerunFrom` and `run.reapStuck`'s
+  the insert. Each replacement gets a new `id`. `run.redrive` and `run.reapStuck`'s
   PENDING-without-job recovery sweep both re-enqueue stages that still carry a
   terminal job row from a previous execution, so an implementation that inserts
   unconditionally either accumulates duplicates or fails against the unique.
-- **`deleteByRunAndStages` retires rows outright.** `run.rerunFrom` calls it for
+- **`deleteByRunAndStages` retires rows outright.** `run.redrive` calls it for
   every stage record it deletes -- including the downstream stages it deletes
   without recreating, whose rows nothing would ever enqueue over.
 
@@ -336,12 +342,10 @@ sequential claims per run:
 | 10,000 / 10 | 2.66 ms mean | 4.37 ms | 1.64x |
 | 50,000 / 100 | 7.90 ms mean | 17.30 ms | 2.19x |
 
-Fairness is materially more expensive on a deep queue -- the claim joins the
-candidate rows against a per-group count of everything RUNNING, where the
-default statement stops at the first index entry -- which is why it is opt-in
-and off by default. On a shallow queue it is free. It is PostgreSQL only;
-constructing a SQLite queue with `fairness` throws at wiring time rather than
-silently ignoring it.
+Fairness checks running counts per group. Its cost depends on queue depth,
+group distribution and how many leading jobs are ineligible. Profile both the
+default and fair paths on representative data. Fairness is opt-in and
+PostgreSQL only. Configuring it on SQLite throws at construction.
 
 ### Two-tier lease expiry
 
@@ -366,7 +370,11 @@ rather than dead-lettered. Defaults and the host knobs live in
 
 ```typescript
 interface AICallLogger {
-  logCall(call: CreateAICallInput): void;
+  logCall(call: CreateAICallInput): void | Promise<void>;
+  flush?(options?: AICallFlushOptions): Promise<AICallFlushResult | void>;
+  deleteForRuns?(runIds: readonly string[]): Promise<number>;
+  pruneCalls?(olderThan: Date, limit: number): Promise<number>;
+  clearExpiredText?(now: Date, limit: number): Promise<number>;
   logBatchResults(batchId: string, results: CreateAICallInput[]): Promise<void>;
   getStats(topicPrefix: string): Promise<AIHelperStats>;
   isRecorded(batchId: string): Promise<boolean>;
@@ -376,6 +384,8 @@ interface AICallLogger {
   listCalls?(topicPrefix: string): Promise<AICallRecord[]>;
 }
 ```
+
+Return the write promise from asynchronous `logCall` implementations so targeted erasure can wait for pending writes. Implement `flush` if the logger buffers calls. Use `getStats` for totals. `listCalls` loads every matching call including prompt and response. `isRecorded` tests for any matching call and cannot establish that every request in a batch was recorded.
 
 `CreateAICallInput` carries `estimatedCost`, `reportedCost`, `costSource`, `servedBy`, `cachedInputTokens` and `reasoningTokens` alongside `cost`; all optional, so an adapter that stores only `cost` keeps compiling and keeps the run cost rollup correct, but cannot answer "what did the registry think this call would cost" afterwards. See 04-ai-integration.md for what each field means.
 
@@ -400,7 +410,15 @@ interface StepLedger {
     patch: StepRecordPatch,
   ): Promise<{ applied: boolean; record: StepRecord | null }>;
   list(stageRecordId: string): Promise<StepRecord[]>;
+  listPendingWaits?(stageRecordId: string): Promise<StepRecord[]>;
   clear(stageRecordId: string): Promise<void>;
+  clearForAgePurge?(
+    stageRecordIds: readonly string[],
+    releaseSignals: (
+      signals: readonly Pick<StepRecord, "stageRecordId" | "stepId">[],
+    ) => Promise<void>,
+  ): Promise<boolean>;
+  deleteForPurge?(stageRecordId: string, persistence: Persistence): Promise<number>;
   /** Optional: delete every row of the stage record except `keepStepIds`. A ledger without it falls back to `clear`. */
   clearExcept?(stageRecordId: string, keepStepIds: string[]): Promise<void>;
 }
@@ -410,14 +428,23 @@ interface StepLedger {
 `error`, `waitState`) follows one rule for every field: a key that is absent, or
 present holding `undefined`, leaves that column alone; any other value,
 **`null` included**, is written. `{ result: null }` therefore records "completed
-with no value" and must overwrite whatever the row held. A ledger that skips
-nullish values replays the previous attempt's result forever, which is exactly
-what the bundled Prisma ledger did before 1.0.0-alpha.10;
-`stepLedgerConformanceSuite` holds any implementation to the rule, and to
-`compareAndSet` with and without a pinned `attempt`. `claim` on Postgres must
-not raise a unique violation on a replay (it aborts a consumer's enclosing
-transaction); `PrismaStepLedger` inserts through
-`createMany({ skipDuplicates: true })` and reads the row back.
+with no value" and must overwrite whatever the row held. Check null handling and compare-and-set with
+and without a pinned `attempt` using `stepLedgerConformanceSuite`.
+
+A replayed claim must leave the caller's PostgreSQL transaction usable.
+PostgreSQL and the Prisma 8 SQLite wrapper use conflict-safe inserts with
+`skipDuplicates: true`. With `createManyAndReturn` the successful insert
+returns the step directly. On a conflict, or after a `createMany` fallback,
+the ledger reads the winning row. Native Prisma 6 and 7 SQLite use a single
+create and handle a uniqueness conflict. A successful `compareAndSet` can
+return the row directly through `updateManyAndReturn`. A miss reads the
+current row, which can be absent.
+
+For deadline scheduling, `listPendingWaits` returns pending wait and signal
+rows with a deadline, ordered by `seq`. This avoids reading completed step
+results. For age-based purge, release signal wake keys before deleting the
+ledger rows that identify them. Return `false` from `clearForAgePurge`
+without changing anything to request the ordinary list and clear path.
 
 The kernel wraps whatever ledger it is given with the claim-check spill
 (`spillThresholdBytes`, see [15-large-payloads.md](15-large-payloads.md)), so
@@ -427,6 +454,9 @@ the port itself never sees a result above the threshold.
 
 ```typescript
 interface BlobStore {
+  getMany?(keys: readonly string[]): Promise<Map<string, unknown>>;
+  deleteForPurge?(key: string): Promise<boolean>;
+  deleteManyForPurge?(keys: readonly string[]): Promise<number>;
   put(key: string, data: unknown): Promise<void>;
   get(key: string): Promise<unknown>;
   has(key: string): Promise<boolean>;
@@ -434,6 +464,12 @@ interface BlobStore {
   list(prefix: string): Promise<string[]>;
 }
 ```
+
+Implement `getMany` to fetch unique keys in bounded batches. Return a map
+of found values by exact key and omit missing keys. `deleteManyForPurge`
+must report only the number of blobs actually removed. The Prisma store
+handles up to 400 distinct keys per query. Bulk reads save round trips, but
+still load the selected data. Keep frequently replayed outputs small.
 
 Stage outputs and replay inputs are read from the blob store by **every process
 that executes or polls a run**, so the store must be shared across them.
@@ -445,7 +481,7 @@ shared-store requirement.
 
 ## Prisma Schema
 
-The authoritative copy of this schema lives in the package [README](../../../README.md#getting-started) and in `prisma/schema.prisma`. If this block and the README ever disagree, trust the README / `prisma/schema.prisma`.
+Use `prisma/schema.prisma` from your installed engine package for Prisma 6 and 7. For Prisma 8 use the [matching contract](#prisma-8).
 
 ### Required Enum
 
@@ -504,10 +540,7 @@ model WorkflowRun {
   labels        Json?
   metadata      Json?
 
-  // The definition version this run is pinned to. NULL means the run was
-  // created before the consumer migrated to definition versioning: it is
-  // claimable and executable by any host, exactly as before. See
-  // `workflow_definitions` for the structure the version identifies.
+  // NULL leaves the run unpinned. Any host serving this workflow can claim it.
   definitionVersion String?
   // How many times `run.redrive` has re-driven this run (Step Functions'
   // redrive count). Never reset -- it counts the whole life of the run.
@@ -521,30 +554,16 @@ model WorkflowRun {
   // List orderings. Every "recent runs" view -- the console's included --
   // is newest-first, optionally narrowed by status, workflow or tenant, and pages
   // on the keyset (createdAt, id), so the tiebreaker travels in the index
-  // and a page is one index range scan with no sort node. These replace
-  // the bare @@index([status]) / @@index([workflowId]): a composite whose
-  // leading column is the same serves every lookup the single-column
-  // index served.
+  // and a page can use an ordered index scan.
   @@index([createdAt(sort: Desc), id(sort: Desc)])
   @@index([status, createdAt(sort: Desc), id(sort: Desc)])
   @@index([workflowId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
-  // The claim: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED, run maxClaimsPerTick times per tick
-  // per host. The same shape job_queue already indexes, and it needs its
-  // own: the (status, createdAt DESC, id DESC) index above cannot serve it
-  // because priority is not in it, so the claim reads every PENDING row
-  // and top-N sorts it. Measured on Postgres 16, 300k runs / 60k pending:
-  // 11.8-15.1 ms before, 0.008-0.022 ms after, for 9 MB of index.
+  // The run claim orders PENDING runs by descending priority and oldest
+  // creation time. A newest-first list index cannot provide that ordering.
   @@index([status, priority(sort: Desc), createdAt])
-  // Definition versioning. The first serves a lookup narrowed to one
-  // version with no workflow. The second is the narrow stand-in for the
-  // @@index([status]) the list orderings above replaced -- a status count
-  // runs index-only off it (3.3 ms at 60k rows, against a heap scan) --
-  // and it also narrows the version-filtered claim. It does NOT cover
-  // `run.listVersions`: that handler passes no status filter and its
-  // aggregate asks for a MIN(createdAt) the index does not carry, so all
-  // three of its shapes plan a parallel sequential scan whatever is here.
+  // Version lookups and claims filtered by status and served versions.
+  // An unfiltered version report can still scan the full history.
   @@index([definitionVersion])
   @@index([status, workflowId, definitionVersion])
   @@map("workflow_runs")
@@ -614,13 +633,13 @@ model WorkflowStage {
   steps           WorkflowStep[]
 
   @@unique([workflowRunId, stageId])
-  @@index([status])
+  @@index([status, nextPollAt])
   @@index([nextPollAt])
   @@map("workflow_stages")
 }
 ```
 
-`attempt` counts the executions of this stage row: 0 for the original execution, incremented by each job retry and by each `run.redrive` / `run.rerunFrom` that reopens or recreates the stage. Annotations written by `ctx.annotate(...)` during a stage inherit its `attempt` value so a later query can distinguish decisions made on different attempts of the same logical stage.
+`attempt` counts the executions of this stage row: 0 for the original execution, incremented by each job retry and by each `run.redrive` / `run.redrive` that reopens or recreates the stage. Annotations written by `ctx.annotate(...)` during a stage inherit its `attempt` value so a later query can distinguish decisions made on different attempts of the same logical stage.
 
 ### WorkflowStep Model
 
@@ -630,8 +649,7 @@ model WorkflowStep {
   stageRecordId String
   // Foreign key "workflow_steps_stageRecordId_fkey" ON DELETE CASCADE, so
   // deleting a stage record, or the run above it, removes its ledger rows
-  // instead of orphaning them. A table created from an earlier 1.0 alpha
-  // lacks it -- the 0.13 -> 1.0 guide has the guarded ADD CONSTRAINT.
+  // instead of orphaning them.
   stage         WorkflowStage @relation(fields: [stageRecordId], references: [id], onDelete: Cascade)
   stepId        String
   seq           Int
@@ -642,8 +660,7 @@ model WorkflowStep {
   deadlineAt     DateTime?
   // Deterministic name for the external effect a `run` step body creates,
   // written before the body runs so an orphaned provider-side effect can be
-  // found from the row after a crash. NULL for wait/signal/sleep rows and
-  // for rows written before 1.0.0-alpha.9.
+  // found from the row after a crash. NULL for wait/signal/sleep rows.
   externalKey    String?
   result        Json?
   error         String?
@@ -652,7 +669,7 @@ model WorkflowStep {
   updatedAt     DateTime @updatedAt
 
   @@unique([stageRecordId, stepId])
-  @@index([stageRecordId])
+  @@index([stageRecordId, seq])
   @@map("workflow_steps")
 }
 ```
@@ -687,7 +704,7 @@ model WorkflowLog {
   message         String
   metadata        Json?
 
-  @@index([workflowRunId])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowStageId])
   @@map("workflow_logs")
 }
@@ -746,7 +763,7 @@ model WorkflowAnnotation {
 
   @@unique([workflowRunId, key, idempotencyKey])
   @@index([workflowRunId, key])
-  @@index([workflowRunId, createdAt])
+  @@index([workflowRunId, createdAt, id])
   @@index([workflowRunId, scope])
   @@index([workflowRunId, actorId])
   @@index([workflowStageRecordId])
@@ -783,26 +800,10 @@ model JobQueue {
   absoluteTimeoutMs  Int?
   absoluteExpiresAt  DateTime?
 
-  // One job row per stage per run. `run.redrive` retires the rows of the
-  // stages it replaces or reopens, and every enqueue path is idempotent on
-  // this pair, so
-  // the invariant is declared here rather than left implicit. Adding it to
-  // an existing database requires collapsing any duplicate rows first --
-  // see the 0.13 -> 1.0 migration guide.
+  // One job per stage per run. Redrive replaces jobs with fresh IDs.
   @@unique([workflowRunId, stageId])
-  // The dequeue: status = 'PENDING' ORDER BY priority DESC, "createdAt" ASC
-  // LIMIT 1 FOR UPDATE SKIP LOCKED. This replaces the bare
-  // @@index([status, priority]) -- a composite whose leading columns are
-  // the same serves every lookup that one served. Carrying the createdAt
-  // tiebreak is what removes the sort node: without it a deep queue reads
-  // and sorts every PENDING row on every claim (measured on Postgres 16,
-  // flat priorities: 0.55 ms at 1,000 ready rows, 26.7 ms at 50,000; with
-  // it, 0.03 ms and 0.04 ms -- flat with depth).
-  //
-  // It costs more on disk than the index it replaces, and the reason is
-  // worth knowing: (status, priority) is almost entirely duplicate keys,
-  // which btree deduplication collapses, while adding createdAt makes
-  // every key distinct. Measured at 150,000 rows: 1 MB -> 10 MB.
+  // Dequeue PENDING jobs by descending priority and oldest creation time.
+  // Delayed, locked and unserved jobs can require extra index probes.
   @@index([status, priority(sort: Desc), createdAt])
   // Queue health reports the age of the oldest waiting job as
   // MIN("createdAt") within a status. Completed rows are retained rather
@@ -816,10 +817,6 @@ model JobQueue {
   @@map("job_queue")
 }
 ```
-
-`@@unique([workflowRunId, stageId])` is required as of 1.0.0-alpha.7. Adding it to
-an existing database fails while duplicate rows are present; collapse them first
-(keep the newest row per pair) -- the [0.13 -> 1.0 guide](../migrations/migrate-0.13-to-1.0.md#database-checklist) has the SQL.
 
 ### OutboxEvent Model
 
@@ -837,7 +834,7 @@ model OutboxEvent {
   deliveryClaim   String?
   retryCount      Int       @default(0)
   dlqAt           DateTime?
-  pruneTerminal Boolean   @default(false)
+  pruneTerminal   Boolean   @default(false)
 
   @@unique([workflowRunId, sequence])
   @@index([publishedAt, dlqAt, workflowRunId, deliveryClaim], map: "outbox_events_delivery_run_idx")
@@ -857,7 +854,7 @@ model OutboxEvent {
 
 The Prisma schema provisions outbox delivery on PostgreSQL and SQLite. Keep `deliveryClaim` nullable. It holds a rotation rank (`r`, 19 digits, `|`) and, during a live claim, an expiry and owner token after it. The rank persists after delivery or a retry so a fresh flusher can resume the rotation with one index lookup. One statement reads the rotation position, claims one head per available run and then each claimed run's next live events, up to an equal share of the page. Flushers compute run heads from the current rows. The live-run sequence index finds the next run head, and the live-run claim index checks for a lease when replay has restored an earlier event. On PostgreSQL the claim needs a raw read (`$queryRaw` or `$queryRawUnsafe`); `createPrismaWorkflowPersistence` refuses a root without one with `OutboxClaimUnsupportedError` (`OUTBOX_CLAIM_UNSUPPORTED`). A database without the schema step (the column, or on SQLite any of the three indexes) makes `outbox.flush` reject with `OutboxSchemaMissingError` (`OUTBOX_SCHEMA_MISSING`), which names the migration; nothing is claimed and the events stay.
 
-Events commit with their state changes. Events are delivered at least once while retries remain. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate using the outbox `eventId` supplied to the sink or plugin. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Failures exhaust the retry budget and move the event to the DLQ; `plugin.replayDLQ` makes it eligible again. The engine’s progress never depends on the sink. Age-based purge leaves outbox rows. Targeted purge deletes them and `engine.prune` removes old published events of terminal runs. For a purged run, a flush skips a live claim until it completes or expires, skips published rows, and skips dead letters until replay; only an operator removes rows with SQL. Claims are stored in `deliveryClaim`, not `publishedAt`; custom adapters must implement the four delivery methods above. Claim via a bounded page of run heads, return each acquired row with its persisted retry count, and mark uncommitted transaction views with `outboxDeliveryDeferred: true` for a later root flush. See 03-runtime-setup.md for expiry, ordering and upgrade boundaries.
+Events commit with their state changes. Events are delivered at least once while retries remain. Delivery can duplicate whenever the sink effect happens without a durable acknowledgement. Examples include a crash or write error after acceptance, an emit in flight at expiry, a sink that commits and then rejects, and partial plugin success. Deduplicate using the outbox `eventId` supplied to the sink or plugin. `workflowRunId` and `sequence` order events within a run, but are not a permanent identity: after an operator deletes the newest outbox rows, the Prisma store can reuse a sequence. Failures exhaust the retry budget and move the event to the DLQ; `plugin.replayDLQ` makes it eligible again. The engine’s progress never depends on the sink. Age-based purge leaves outbox rows. Targeted purge deletes them and `engine.prune` removes old published events of terminal runs. After age-based purge a flush skips a live claim until it completes or expires, skips published rows, and skips dead letters until replay. Claims are stored in `deliveryClaim`, not `publishedAt`; custom adapters must implement the four delivery methods above. Claim via a bounded page of run heads, return each acquired row with its persisted retry count, and mark uncommitted transaction views with `outboxDeliveryDeferred: true` for a later root flush. See 03-runtime-setup.md for expiry and ordering.
 
 ### IdempotencyKey Model
 
@@ -894,7 +891,13 @@ model AICall {
   response      String   @db.Text
   inputTokens   Int
   outputTokens  Int
-  cost          Float
+  cost              Float
+  estimatedCost     Float?
+  reportedCost      Float?
+  costSource        String?
+  servedBy          String?
+  cachedInputTokens Int?
+  reasoningTokens   Int?
   workflowRunId String?
   tenantId      String?
   labels        Json?
@@ -943,20 +946,24 @@ const aiCallLogger = createPrismaAICallLogger(prisma);
 // shared across them.
 const blobStore = createPrismaBlobStore(prisma);
 const stepLedger = createPrismaStepLedger(prisma);
-
-// SQLite - uses optimistic locking instead of FOR UPDATE SKIP LOCKED
-const persistence = createPrismaWorkflowPersistence(prisma, {
-  databaseType: "sqlite"
-});
-const jobQueue = createPrismaJobQueue(prisma, {
-  databaseType: "sqlite",
-  workerId: "my-worker-id"  // optional
-});
 ```
 
-`PrismaWorkflowPersistence`, `PrismaJobQueue`, `PrismaAICallLogger`, `PrismaStepLedger` and `createEnumHelper` do not accept `prisma: any`. They require a structural `EnginePrismaClient` shape (a type exported from `@bratsos/workflow-engine/persistence/prisma`, which you rarely need to write by name). Any real Prisma-generated client (6.x or 7.x) satisfies it automatically; a Prisma 8 client has no delegates, so `fromPrisma8(db)` returns one that does (its type extends this shape, with the raw members required). The shape only requires the delegates the adapters actually call plus optional `$transaction`/`$queryRaw`/`$queryRawUnsafe`/`$executeRaw`/`$Enums`. The required delegates are exactly: `workflowRun`, `workflowStage`, `workflowStep`, `workflowLog`, `workflowArtifact`, `workflowAnnotation`, `outboxEvent`, `idempotencyKey`, `jobQueue`, `aICall`; `workflowDefinition` is optional (its absence turns definition versioning off rather than failing to start), and `createPrismaBlobStore` needs only `workflowBlob`. **A wall of `PrismaClient is not assignable to EnginePrismaClient` errors means one of those models is missing from your schema** (after an upgrade to 1.0 it is almost always `WorkflowStep`): add the model, run `prisma generate`, and the error goes away. The only other visible effect is on hand-written mocks/fakes: a `PrismaClient`-shaped test double missing a delegate the adapter actually calls fails to typecheck, where it previously compiled silently under `any`. No runtime behavior change.
+For SQLite use a client connected to the same file for all adapters.
 
-If your schema names the status enum differently (for example `WorkflowStatus`, with or without `@@map`), pass it: the Postgres claim path casts with `::"<name>"` (since 0.11) and fails with `42704 type "Status" does not exist` otherwise. The persistence also accepts a `now` clock; the raw claim statement binds that clock's reading as an ISO string (converted with `AT TIME ZONE 'UTC'`) instead of `NOW()`. The job queue accepts `now` too, but on PostgreSQL the lease stamps (`lockedAt`, `startedAt`) come from the database clock and `staleLeaseThresholdMs` is measured there; `now` only feeds the SQLite dequeue and the timestamps written outside the raw statement.
+```typescript
+// Use a client connected to SQLite, or fromPrisma8(db) with the SQLite contract.
+const options = { databaseType: "sqlite" } as const;
+const sqlitePersistence = createPrismaWorkflowPersistence(sqliteClient, options);
+const sqliteJobQueue = createPrismaJobQueue(sqliteClient, options);
+const sqliteStepLedger = createPrismaStepLedger(sqliteClient, options);
+const sqliteLogger = createPrismaAICallLogger(sqliteClient, options);
+// Optional when using the WorkflowBlob table
+const sqliteBlobStore = createPrismaBlobStore(sqliteClient, options);
+```
+
+The adapters accept the structural `EnginePrismaClient` type from `@bratsos/workflow-engine/persistence/prisma`. Use a generated Prisma 6 or 7 client or wrap a Prisma 8 runtime with `fromPrisma8(db)`. For a missing delegate error check `workflowRun`, `workflowStage`, `workflowStep`, `workflowLog`, `workflowArtifact`, `workflowAnnotation`, `outboxEvent`, `idempotencyKey`, `jobQueue` and `aICall`. Include `workflowDefinition` for versioning and `workflowBlob` for `createPrismaBlobStore`. Include the same methods in test doubles. Pass through the raw read and transaction methods used by the adapter.
+
+Use `statusEnumName` if PostgreSQL calls the status enum something other than `Status`. Run claims bind the supplied `now` clock in UTC. PostgreSQL job claims, heartbeats and lease expiry use the database clock. SQLite dequeue and heartbeat use the process clock. The queue's `now` option affects selected operations, including SQLite absolute deadline checks.
 
 ```typescript
 const persistence = createPrismaWorkflowPersistence(prisma, {
@@ -968,7 +975,7 @@ const persistence = createPrismaWorkflowPersistence(prisma, {
 
 Definition registration requires `$executeRaw` on injected clients. Keep `@@map("workflow_definitions")` and its shipped column names: the raw SQL does not support remapping that table or its columns.
 
-`definitionVersioning` is the escape hatch that skips both checks: `false` for a client whose schema carries the models against a database deliberately left unmigrated, `true` for a model surface the structural detection cannot see (a hand-written wrapper, a proxy). Left unset, the client is checked synchronously for a `workflowDefinition` delegate and the database is confirmed once, lazily, through a catalogue read (`to_regclass` / `pg_attribute` on Postgres, `sqlite_master` / `pragma_table_info` on SQLite) that answers "absent" instead of raising, so it cannot abort a transaction the kernel is running inside.
+`definitionVersioning` is the escape hatch that skips both checks: `false` for a database running without definition versioning, `true` for a model surface the structural detection cannot see (a hand-written wrapper, a proxy). Left unset, the client is checked synchronously for a `workflowDefinition` delegate and the database is confirmed once, lazily, through a catalogue read (`to_regclass` / `pg_attribute` on Postgres, `sqlite_master` / `pragma_table_info` on SQLite) that answers "absent" instead of raising, so it cannot abort a transaction the kernel is running inside.
 
 ## Database Type Options
 
@@ -977,7 +984,7 @@ The Prisma implementations support both PostgreSQL and SQLite:
 | Database | Locking Strategy | Use Case |
 |----------|-----------------|----------|
 | `postgresql` (default) | `FOR UPDATE SKIP LOCKED` | Production, multi-worker |
-| `sqlite` | Transaction-based claiming; Prisma 8 serializes writes per root client | Development, one process per file |
+| `sqlite` | Transaction-based claiming; Prisma 8 coordinates writes per file in one process | Development, one process per file |
 
 ```typescript
 type DatabaseType = "postgresql" | "sqlite";
@@ -993,12 +1000,12 @@ interface PrismaWorkflowPersistenceOptions {
 interface PrismaJobQueueOptions {
   workerId?: string;            // Default: auto-generated, or the host's (see below)
   databaseType?: DatabaseType;  // Default: "postgresql"
-  now?: () => Date;             // SQLite dequeue and non-raw writes only; Postgres lease stamps use the database clock
+  now?: () => Date;             // Includes SQLite absolute deadline checks. Dequeue uses system or database time.
   fairness?: JobQueueFairness;  // Postgres only; see "Per-group fairness"
 }
 
 interface PrismaStepLedgerOptions {
-  databaseType?: DatabaseType;  // "sqlite" keeps the create-and-catch claim; Postgres uses createMany({ skipDuplicates: true })
+  databaseType?: DatabaseType;  // Use "sqlite" for SQLite on all supported Prisma versions
 }
 
 interface PrismaAICallLoggerOptions {
@@ -1017,9 +1024,8 @@ normally constructed first. Left to itself it generates `worker-<pid>-<timestamp
 which matches no `NodeHostConfig.workerId` and makes "which worker ran this stage"
 unanswerable from the job row.
 
-As of 1.0.0-alpha.7 / host-node 0.4.4, `createNodeHost(...).start()` offers its
+`createNodeHost(...).start()` offers its
 `workerId` to the transport (`JobTransport.adoptWorkerId`, optional on the port).
-So:
 
 - **`createPrismaJobQueue(prisma)`** -- the queue adopts the host's id. This is
   what you want under a host.
@@ -1059,7 +1065,9 @@ Do not change only the datasource provider. Derive `prisma/schema.prisma` from t
 
 Use the guide's Node runner for both CLI provisioning commands and runtime construction. It builds `file:${resolve("prisma/dev.db").replace(/\\/g, "/")}` from an absolute path, so schema, CLI and adapter use the same file. Keep spaces and Unicode literal. Prisma 6/7's Windows SQLite parser accepts the normalized `file:C:/...` form; `pathToFileURL` emits `file:///C:/...`, which `db push` rejects with OS error 161. For Prisma 6, append `?connection_limit=1` and construct `new PrismaClient({ datasourceUrl })`; this limits its native pool to one connection so engine writes serialize. On Windows ARM64, use x64 Node 24.11.0 under emulation for Prisma 6.19.3; its native query engine did not load under ARM64 Node 24.11.0. Prisma 7.10.1 passed on ARM64 Node 24.11.0. For Prisma 7, construct `new PrismaClient({ adapter: new PrismaBetterSqlite3({ url }) })` from `@prisma/adapter-better-sqlite3`. Run `generate`, then `db push` into the new file; use `--skip-generate` on Prisma 6 when following the guide's separate generation step. Pass `{ databaseType: "sqlite" }` to SQLite-aware engine factories.
 
-A SQLite file belongs to the Prisma major that created it: Prisma 6 stores `DateTime` as integer epoch milliseconds, Prisma 7 and 8 as ISO text, and SQLite orders every integer before every text value, so a date comparison between the two is decided by the type. Read through another major, a Prisma 6 file made `listRunsForPurge` return a run completed a moment ago (retention would delete it), `getStuckRuns` return a run updated a moment ago (`run.reapStuck` would fail it) and `getSuspendedStages` return a stage not due for an hour; a Prisma 7 file read through Prisma 6 never returned a stage whose deadline had passed. Use one Prisma major per file. The SQLite adapters enforce the integer/text half of this and fail closed: `PrismaWorkflowPersistence`, `PrismaJobQueue`, `PrismaStepLedger`, `PrismaAICallLogger` and the console read port check before every method (the blob store compares no dates). The check is one statement through the client's tagged `$queryRaw`, or `$queryRawUnsafe` when that is all it has: the oldest and newest stored value of every date column an index leads with (`workflow_runs.createdAt`, `outbox_events.publishedAt` and `dlqAt`, `workflow_stages.nextPollAt`, `job_queue.nextPollAt`), the date of one row of each table no run implies (`job_queue.createdAt`, `outbox_events.occurredAt`, `idempotency_keys.createdAt`, `ai_calls.createdAt`), and a `Date` as the client binds it; it compares numeric INTEGER and REAL as the same class (including better-sqlite3's `unixepoch-ms`), and compares the form when both are text (digits replaced, so Prisma 7's `+00:00` differs from Prisma 8's `Z`). Outcomes: a foreign class or form throws `SqliteDateStorageError` (`code: "SQLITE_DATE_STORAGE_MISMATCH"`, `kind` `"class"` or `"form"`, `column`) before reading or writing, and the next call checks again (a refusal is not remembered, so a fixed file runs without a restart); a date in SQLite's own form (`2026-11-18 06:30:09`, written by `CURRENT_TIMESTAMP`, `datetime('now')` or the Prisma 6/7 `createdAt` column default when an insert leaves the column out; never by the engine) anywhere in an indexed date column (a walk of one index seek per stored day) throws it with `kind: "sqlite-timestamp"` and `recovery`, the statement that rewrites those rows: Prisma 6 `UPDATE "workflow_runs" SET "createdAt" = CAST(ROUND((julianday("createdAt") - 2440587.5) * 86400000) AS INTEGER) WHERE typeof("createdAt") = 'text' AND substr("createdAt", 11, 1) = ' '`, Prisma 7 `UPDATE "workflow_runs" SET "createdAt" = strftime('%Y-%m-%dT%H:%M:%f+00:00', "createdAt") WHERE substr("createdAt", 11, 1) = ' '`, Prisma 8 the same with `%fZ`; run it for each date column other SQL writes, then retry; dates all of this client's class and form pass, remembered for the client (not when a Prisma 8 root's connection is inside a transaction the consumer opened, whose uncommitted rows the check saw); no stored date at all runs the call and checks again on the next one (safe: every table is sampled or belongs to a run whose date is read, so no row exists that the call could compare); a check that fails (database error, missing table) throws `SqliteDateStorageUnverifiedError` (`reason: "probe-failed"`, the original rejection as `cause`), runs nothing, and the next call checks again. The message uses `Unprintable error` when the rejection cannot be formatted. A client with neither raw read throws `SqliteDateStorageUnverifiedError` (`reason: "no-raw-query"`) on every call. Refused in all six cross directions, on real files, for every adapter, the console and both hosts, cold and with a process that had started on the empty file before the other major wrote. Prerequisite: one Prisma major per file, also while it is empty: two majors starting on an empty file cannot be told apart until one writes; after that, the other refuses on its next call. Cost: one statement until a check is conclusive, p50 under 0.5 ms with 100,000 rows per table. `createNodeHost(...).start()` rejects with either error before it installs anything (a `stop()` during the check cancels the start), and the serverless host's entry points check on every call (through the optional `JobTransport.verifyStorage()`). Not seen: the other ISO form (`+00:00` among `Z`) on rows strictly between the oldest and newest of an indexed column, and rows of a sampled table other than the one read, SQLite's own form included; such a row is seen, and the file refused, once it becomes the oldest, newest or read row (for example after `run.purge`). The other date columns are not read at all (`workflow_runs.updatedAt`, `startedAt` and `completedAt`, every `workflow_stages` date but `nextPollAt`, `job_queue.lockedAt`, `startedAt` and `completedAt`, and every date column of other tables): another form there, such as SQLite's `CURRENT_TIMESTAMP` text in `workflow_runs.updatedAt`, passes the check, and a filter on that column then compares by storage type. For a major switch, follow the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors). A drained file has no unpublished events or live delivery claims, and dead letters have been resolved or explicitly selected for deletion. The procedure then purges runs and clears the outbox, idempotency and AI tables. The linked procedure checks for orphaned jobs and for TEXT-affinity files before switching to a numeric writer, including 8 → 7 → 6. Apply SQLite schema changes in a separate process with all engine clients closed. A probe that never settles keeps operations sharing the client pending.
+Use one Prisma major per SQLite file. Prisma 6 stores integer epoch milliseconds. Prisma 7 and 8 use ISO text with different UTC suffixes. Mixing date representations can silently break polling, expiry and retention predicates. See [Switching SQLite Prisma majors](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors) for file compatibility.
+
+The SQLite persistence, job queue, step ledger, AI logger and console share a date check per client. Keep `$queryRaw` or `$queryRawUnsafe` on client wrappers. A conclusive pass is cached for committed data. Concurrent calls share the in-flight check. Empty files and failed checks are probed again. The blob store compares no dates. The check samples rows, examines index endpoints and seeks once per stored text day in the five indexed columns. Preserve the leading date indexes and write timestamps through the same Prisma client. The probe cannot detect every mixed date in unexamined rows. `SqliteDateStorageError` reports incompatible representations and `SqliteDateStorageUnverifiedError` indicates that verification could not complete. Resolve the cause before retrying.
 
 ## Prisma 8
 
@@ -1150,7 +1158,7 @@ await db.transaction(async (tx) => {
 });
 ```
 
-Like a Prisma 6 or 7 `tx`, the result has no `$transaction`: no nested transactions, and `enqueue` and `enqueueParallel` throw. To enqueue inside the transaction, use `workflow_engine_enqueue` (see [installation and upgrade](#transactional-enqueue-from-sql-postgresql)) through the transaction's raw lane, which takes strings, numbers and booleans and rejects a `Date` or an array, so the input goes in as JSON text:
+Like a Prisma 6 or 7 `tx`, the result has no `$transaction`: no nested transactions, and `enqueue` and `enqueueParallel` throw. To enqueue inside the transaction, use `workflow_engine_enqueue` (see [installation](#transactional-enqueue-from-sql-postgresql)) through the transaction's raw lane, which takes strings, numbers and booleans and rejects a `Date` or an array, so the input goes in as JSON text:
 
 ```ts
 await db.transaction(async (tx) => {
@@ -1243,13 +1251,21 @@ Turn on write-ahead logging once, after the file exists: `sqlite3 ./dev.db 'PRAG
 
 Pass `{ databaseType: "sqlite" }` to `createPrismaWorkflowPersistence`, `createPrismaJobQueue`, `createPrismaStepLedger`, and `createPrismaAICallLogger`. The console read port takes `createPrismaConsoleReadPort(prisma, { databaseType: "sqlite" })`. `fromPrisma8` reads the target from `contract.target` and needs no option; passing an adapter option that disagrees with the contract fails at construction and names the matching value.
 
-The Prisma 8 SQLite wrapper queues every engine write made through one root client; root reads remain available. Several root clients of one file in one process (a `fromPrisma8(db)` over each of several `db` objects) share one write queue, keyed by the file `PRAGMA database_list` reports, so symlinked and relative paths join it too. A queued write that waited behind another first yields to the event loop, so timers keep firing during a burst. Each autocommit write first holds back the other roots' reads in flight, as described below for commits; an adapter transaction does so only at its commit, so its callback can read through another root of the file. A write through another root inside a transaction's callback waits for that transaction (SQLite has one writer) and fails it with `P2028` at its deadline; use the transaction client. A raw `BEGIN` left open on a root before its first adapter call makes engine writes on that root wait for it, for at most 5 s, and then fail with a busy error. On another root of the file they wait only while it can hold their commit back: on a rollback journal for as long as it is open, in WAL only once it has written (a read-only one blocks no writer there). Held engine writes wait without blocking the event loop and resume in call order; a statement of that transaction that may write first waits for the engine write in progress, so it never meets one between the check and its commit. The error names the connection: `the SQLite root connection is inside a transaction ...` for the write's own root, `another SQLite root connection of this process on the same file ...` for another root. Closing a client (`db.close()`) ends its raw transaction, so writes waiting on it go at once, and removes its root from the file's queue; the file keeps the queue until the writes queued on it, a `$transaction` included, have run, so a root opened meanwhile still waits behind them. Three cases are not coordinated, as before this queue: a database `ATTACH`ed to a root under another root's file name (it is keyed by its main file only), your own `db.transaction(...)` on any root, and a read your code iterates on another root and pauses: on a rollback-journal file an engine write then waits the busy timeout synchronously and fails `database is locked`. Use WAL for those. A consumer's direct `db.transaction(...)` call is outside that queue and can still contend with an engine write. On Prisma 8 such an engine call through the root client waits up to the root connection's `busy_timeout` (5 s by default) and then fails with a transient SQLite busy error. A failed root write leaves nothing behind, and every later root write commits: a root statement that is not provably a read (`SELECT`, `VALUES`, `EXPLAIN`, or `WITH` ending in `SELECT` or `VALUES`) waits in the root write queue, and only its turn in the queue runs it, inside `BEGIN IMMEDIATE` when it returns rows, through the driver's `execute` when it returns none, and as it is when it is a `PRAGMA` that returns rows (none of SQLite's opens a write transaction). A root read that fails this way at its first step is a limit of the Prisma 8 SQLite driver: `node:sqlite` does not reset that statement, the adapter cannot reach it, and it stays active on the root connection until it is garbage collected (within milliseconds under steady root traffic; after seconds, or not until the next collection, in an idle process). Until then, with a rollback journal the root holds its read lock, so other connections, the adapter's own `$transaction` connections included, cannot commit (they fail busy after their own timeout) while root writes still commit; in WAL the root reads a stale snapshot, its writes fail with `SQLITE_BUSY_SNAPSHOT` (errcode 517) once another connection has committed, and checkpoints are held back. No write is acknowledged and then lost. The driver also hands every root read's rows over one at a time across microtasks, holding the read lock in between (a read of one row for 17 microtasks, about 14 more per row, whatever the row width). So on a rollback-journal file an adapter transaction (`$transaction`, the kernel's transactions, a `createMany` split into chunks) waits before its commit for the root reads in flight, and root reads that start meanwhile wait for that commit; without this its COMMIT on another connection of the same process waited its busy timeout synchronously and failed with `Transaction commit failed`. Root reads therefore stay available except while such a commit waits, and WAL files skip the wait (when reads are in flight the adapter reads `PRAGMA journal_mode` at that commit, so a mode changed later is followed). In WAL, a root write that fails `SQLITE_BUSY_SNAPSHOT` because a root read in flight still holds an older snapshot waits for those reads and runs once more. Every one of these waits is bounded, and none waits on a read that is not moving. The wrapper's own reads are waited for up to 5 s (the default busy timeout); the commit then gets only what is left of those 5 s, so it fails no later than it would without the wait. A read that your code iterates (`for await` over `db.orm`, `db.query`, or an iterator you leave unfinished) is waited for only while it keeps handing over rows: once a whole event-loop turn passes without a row, its consumer holds it, perhaps while awaiting this very write, and the write goes ahead at once. A write you await inside such a loop is therefore not delayed by the loop's read; on a rollback-journal file an adapter transaction committed under a read your code holds open fails with `Transaction commit failed` after the busy timeout, as it would without the wrapper (finish or `return()` the iterator, or use WAL). Each wait releases the reads it held back when it ends, whatever its outcome, so one stuck caller never stops the others. A consumer's own `db.transaction(...)` is outside this: on a rollback-journal file its COMMIT fails with `Transaction commit failed` when a root read is in flight in the same process. Concurrent work in one process with your own transactions needs WAL. This covers every statement on the client's root connection, whatever API sends it: the wrapper, `db.orm`, `db.sql`, `db.query`/`db.execute` with `db.raw`, and prepared statements. The wrapper takes over the root driver of the client you pass (`db.runtime().driver`, which Prisma 8 rc.21 does not type) at its first call, not when it is built, so `db.connect()` before or after `fromPrisma8(db)` behaves as without it. Statements you send through `db.orm`, `db.sql`, `db.query` or `db.execute` before that first call are not coordinated. A read from then that is still returning rows is not counted: on a rollback-journal file an adapter commit then fails with `Transaction commit failed` after the busy timeout, and in WAL the engine's write fails `SQLITE_BUSY_SNAPSHOT`, as without the wrapper. Neither is a read you start inside a transaction opened then and still hold after its `COMMIT`: an engine write during it fails after the busy timeout (`Transaction commit failed` on a rollback journal, `database is locked` in WAL), as without the wrapper. A write sent then runs at once, outside the write queue, as without the wrapper. A `BEGIN` or `SAVEPOINT` sent then runs, and is handled as described below. The driver is shared by every wrapper and every copy of the engine over that client: a read through any of them is counted as above, and a statement that may write runs in the wrapper's write queue, one at a time with the engine's. A root write that returns rows also holds root reads back until it commits, so no read sees rows that a failed COMMIT then takes back. Opening a transaction on the root (`BEGIN` or `SAVEPOINT`, through the wrapper, `db.execute` or `db.query`) is refused with `fromPrisma8: BEGIN on the root ... Use $transaction`, because other callers' writes would join it: use `$transaction(...)` or `db.transaction(...)`, where savepoints are allowed. Ending one (`COMMIT`, `END`, `ROLLBACK`, `ROLLBACK TO`, `RELEASE`) is never refused. The wrapper reads the root connection's transaction state from the connection itself when it takes the driver over, and again after each of your statements while the root is in a transaction it did not open. Such a transaction can only come from a `BEGIN` or `SAVEPOINT` sent before the first adapter call. While it lasts, the statements you send through `db.execute` and `db.query` run inside it as they would without the wrapper; raw statements through the wrapper (`$executeRaw`, `$executeRawUnsafe`) count as engine writes, so send yours through `db.execute`. Every engine write (each adapter call on the root, each `$transaction`, each `kernel.dispatch`) waits for it to end, for at most 5 s. If it has not ended by then, the write fails with a busy error (`code: "SQLITE_BUSY"`): `fromPrisma8: the SQLite root connection is inside a transaction this adapter did not open ...`. An engine write never joins your transaction, so your `ROLLBACK`, or closing the client without `COMMIT`, never takes back a write the engine acknowledged. If a future Prisma 8 build has no such driver, the wrapper logs one warning (`fromPrisma8: this Prisma 8 build exposes no root driver ...`) and sees only its own reads: reads through `db.orm` or `db.query` then make an adapter commit fail on a rollback-journal file as described for your own transactions, writes sent there are not queued with the engine's, and raw transaction control through `db.execute` is not refused. It needs another connection to keep the root from reading for longer than the root's busy timeout: with a rollback journal, by holding the file's `EXCLUSIVE` or `PENDING` lock (`BEGIN EXCLUSIVE`, or a commit waiting for readers), not by an open transaction that has written, which leaves readers alone; in WAL, by holding the file in exclusive locking mode. The engine's own transactions in one process did not cause it in testing. Keep the default 5 s busy timeout or longer, prefer WAL, and keep other processes and tools off the file. Always build transactional ports over the passed transaction client. A root write or transaction from another caller waits for the active transaction and then runs, whether that transaction commits or rolls back. An adapter call made from inside a transaction's own callback belongs to it: it is rejected with `P2028` once that transaction rolls back, at the deadline if the callback is waiting on it. A `$transaction` started inside a callback, on that root client or on another root of the file, belongs to it too: it waits for the outer transaction, is rejected with `P2028` (`Transaction rolled back before an outer adapter write could run`) when that transaction rolls back at its deadline, and neither commits. Never start one there. A callback that enters an external `AsyncResource` loses that link, so its root write runs after the rollback and persists; use the transaction client for anything that must roll back with the transaction. On Prisma 6/7, the adapters serialize root writes through one client and observe its native SQLite transaction lifecycle after they are constructed, so a transaction opened on that client takes a turn in the same queue; create the root ports before starting consumer transactions. On SQLite on Prisma 6 and 7, `maxWait` does not bound the time a raw transaction waits in that queue; everything ahead of it has a deadline. Direct writes through an unwrapped consumer client remain the consumer’s responsibility: on Prisma 7 one made during an open transaction runs on that transaction's connection and goes with its rollback. Calling a root port inside a raw `client.$transaction(fn)` used to commit with that transaction on Prisma 7 by accident of the shared connection; it now fails with `P2028` after 5 s while the adapter write persists alone. Build ports over `tx`. Run one process per SQLite file. Multiple processes sharing a SQLite file are unsupported; use PostgreSQL for production or multi-process deployments. SQLite has no `statement_timeout`, and the console cannot cancel an SQLite query with `statementTimeoutMs`. The SQL enqueue function described below is PostgreSQL-only.
+Use one host process per SQLite file and share one root client across the kernel's persistence, queue, ledger, blob store and AI logger. This lets the kernel bind supported reads to an active persistence transaction. For custom ports, return only transaction-scoped reads from `transactionReads(persistence)`. A scoped `getMany` must read and decode the same values as `get`. Do not retain a scoped reader past its callback. Writes keep their original binding.
+
+**Transaction boundaries.** Build all ports that must commit or roll back together over the supplied `tx`. Awaiting a queued root write or starting another root transaction inside the callback can block the outer transaction until its timeout (`P2028`). A write that loses its async context can commit independently after rollback. Keep provider calls, sink delivery and work on separate root clients outside the transaction.
+
+- **Prisma 6 and 7** serialize adapter writes and observe native transactions on the same client. Construct root ports before opening consumer transactions. `maxWait` does not bound the time spent waiting in this queue. A direct unwrapped write on Prisma 7 can use the active transaction's connection and roll back with it.
+- **Prisma 8** coordinates wrapped clients in one process by the main database path reported by `PRAGMA database_list`. Relative paths and symlinks resolve to the same queue. Other processes, attached databases accessed as another client's main database, and direct `db.transaction(...)` calls are outside that queue.
+- **Read availability.** Prisma 8 root reads can overlap transaction callbacks. A rollback-journal commit pauses new root reads and waits for active reads to drain within a five-second budget. WAL commits skip this wait. Autocommit writes can pause other roots' reads. A row-returning root write also pauses reads on its own connection while it owns the transaction. A root write that encounters `SQLITE_BUSY_SNAPSHOT` in WAL can wait for readers and retry once.
+- **Iterators.** Finish or close application iterators promptly. The wrapper stops waiting for an iterator if it makes no progress for a whole event-loop turn. Leaving it open while awaiting a write can cause `database is locked` or `Transaction commit failed` on a rollback journal. Prefer WAL for concurrent reads.
+- **Raw statements.** The Prisma 8 wrapper coordinates the root driver on its first adapter call. Finish any earlier work before this call. Use `$transaction` for a wrapper-managed transaction. The wrapper refuses a root `BEGIN` or `SAVEPOINT` because concurrent callers could join it. A transaction started beforehand can hold up engine writes for five seconds and cause `SQLITE_BUSY`. Commit or roll it back through its original client.
 
 Change `journal_mode` on a database the engine is using only through the wrapped client's root connection, after the adapter's first call and outside a `$transaction` callback (sent from inside one, the statement waits for that transaction and times out). In the SQLite that `node:sqlite` ships on Node 22 and 24, a connection that leaves WAL keeps its page cache as of its last read, and its next write then loses rows that another connection committed. The wrapper drops the root connection's page cache, attached databases included, after any root statement that names `journal_mode`, however it is spelled and whichever API sends it (the wrapper, `db.query`, `db.orm`, `db.sql`). A mode change from any other connection or process (the `sqlite3` tool, a plain Prisma 8 client), or sent to the root before the adapter's first call, is not covered: it can lose rows the engine committed, so make it before the engine starts.
 
 Known limitation under Bun: changing `journal_mode` at runtime, or leaving WAL, after the engine has committed a transaction can fail with `database is locked`. Bun's `node:sqlite` `close()` leaves a connection (its locks and WAL membership) open until its statements are collected, and the Prisma 8 driver gives each transaction a connection of its own. Staying in one journal mode is unaffected; set it before the engine starts.
 
-Use this contract for a fresh Prisma 8 file. For an existing file, follow the [SQLite major-switch procedure](https://workflow-engine.dev/persistence/prisma-setup#switching-sqlite-prisma-majors).
+
 
 
 ## Environments
@@ -1272,11 +1288,6 @@ type Status =
   | "FAILED"      // Finished with error
   | "CANCELLED"   // Manually stopped
   | "SKIPPED";    // Bypassed (stage-specific)
-
-// Deprecated aliases (use Status instead)
-type WorkflowStatus = Status;
-type WorkflowStageStatus = Status;
-type JobStatus = Status;
 ```
 
 ## Record Types
@@ -1301,7 +1312,7 @@ interface WorkflowRunRecord {
   totalTokens: number;
   priority: number;
   metadata: unknown | null;
-  definitionVersion: string | null;   // null for a run created before the migration; claimable by any host that holds its workflow
+  definitionVersion: string | null;   // null for an unpinned run that any host serving this workflow can claim
   redriveCount: number;               // times run.redrive has re-driven this run; never reset
 }
 
@@ -1398,7 +1409,7 @@ interface UpdateStageInput {
 
 ## Custom Persistence Implementation
 
-For non-Prisma databases or testing. Target `PersistenceCore` -- it is what the kernel actually calls. Since 1.0 that includes `listRunsForPurge` / `deleteRun` (`run.purge`), the four definition-versioning methods (an adapter without the schema returns `false` / `null` / `[]` and ignores `serves`), `claimNextPendingRun`'s `serves` option, and `getSuspendedStages`'s `{ limit, serves }` -- the adapter must order oldest `nextPollAt` first and cap at `limit`, or the poller's `maxChecks` window fills with rows it cannot act on:
+For non-Prisma databases or testing. Target `PersistenceCore` -- it is what the kernel actually calls. The contract includes `listRunsForPurge` / `deleteRun` (`run.purge`), the four definition-versioning methods (an adapter without the schema returns `false` / `null` / `[]` and ignores `serves`), `claimNextPendingRun`'s `serves` option, and `getSuspendedStages`'s `{ limit, serves }` -- the adapter must order oldest `nextPollAt` first and cap at `limit`, or the poller's `maxChecks` window fills with rows it cannot act on:
 
 ```typescript
 import type { PersistenceCore } from "@bratsos/workflow-engine";
@@ -1487,7 +1498,7 @@ The Prisma adapters serve `getActiveWorkStats` and `getJobStats` from the
 `outbox_events_publishedAt_idx` / `outbox_events_dlqAt_idx` when the tables
 were never analysed or their statistics are current. Statistics that are out of date are the exception on PostgreSQL. When `ANALYZE` ran while most rows were active and the tables then grew by terminal rows without another (autovacuum off or behind, or a bulk load after the last `ANALYZE`), the planner still believes most rows are active and reads the whole table for the runs, jobs and unpublished-outbox counts: on Prisma 7 with 100,000 terminal rows per table, these counts used 1,725, 1,640 and 1,430 buffers, respectively (177, 165 and 144 at 10,000). The stage count used 10 buffers in this Prisma 7 measurement. The due-stage and dead-letter counts each used 3. Planner choices depend on the stored estimates. `ANALYZE workflow_runs, workflow_stages, job_queue, outbox_events` restores the index plans. SQLite is bounded in that state too: its statements mark the active-status, unpublished, due and dead-letter terms as rare with `likelihood()`, so the planner searches the index whatever `sqlite_stat1` says (asserted at 10,000 and 100,000 rows on Prisma 6, 7 and 8). The unpublished count uses a disjunct to keep the planner off the broad `dlqAt IS NULL` range. The dead-letter count starts at the first non-NULL `dlqAt` entry. On PostgreSQL it uses a bounded date range from 1970-01-01 through 9999-12-31, so a dead letter stamped before 1970 by a test clock is excluded.
 
-Delivery uses a separate claim statement which seeks to the first live event of each run, then seeks strictly past the run. It skips runs with live leases and resumes after the last run claimed by that adapter instance. SQLite uses the same sequence index to list unpublished events. The claim and inspection accept either raw-read method. On SQLite the adapter checks date storage before either operation, and before owner verification or acknowledgement. `stats-query-plans.test.ts` verifies stats, claims and owner-guarded writes as an ordinary PostgreSQL role and checks SQLite plans. It covers 0, 10,000 and 100,000 rows, stale statistics, dense and wide backlogs, and live claims.
+Delivery uses a separate claim statement which seeks to the first live event of each run, then seeks strictly past the run. It skips runs with live leases and uses the rotation rank persisted in `deliveryClaim` to resume across flusher instances. SQLite uses the same sequence index to list unpublished events. The claim and inspection accept either raw-read method. On SQLite the adapter checks date storage before either operation, and before owner verification or acknowledgement. `stats-query-plans.test.ts` verifies stats, claims and owner-guarded writes as an ordinary PostgreSQL role and checks SQLite plans. It covers 0, 10,000 and 100,000 rows, stale statistics, dense and wide backlogs, and live claims.
 
 Two suites wait on real time (no injectable clock, no "flush pending writes"
 call), so keep the runner's per-test timeout at its 5 s default or higher.
@@ -1525,49 +1536,34 @@ work atomically with the rows that justify it. It ships as SQL in the package
 (`sql/enqueue.sql`), not as something the engine creates at runtime, so the
 consumer's migration owns it.
 
-The same file installs and upgrades. It is idempotent and drops nothing:
-it creates the nine-argument overload, then replaces the released
-seven-argument function in place, which keeps that function's owner, ACL
-and the views or wrappers that depend on it. Table names resolve through
-the caller's search path. psql takes a libpq connection string:
-remove Prisma-only parameters such as `schema` and `statement_cache_size`,
-and select a non-public engine schema with
-`PGOPTIONS='-c search_path=<schema>'`.
+The script defines seven- and nine-argument forms of `workflow_engine_enqueue`.
+Use the nine-argument form to pass a tenant or labels. Table names resolve
+through the caller's search path. For psql, remove Prisma-only parameters
+such as `schema` and `statement_cache_size` from the connection string.
+Select a non-public engine schema with `PGOPTIONS='-c search_path=<schema>'`.
 
-A new function gets the database's default function ACL, which lets
-`PUBLIC` execute it. Existing callers of the seven-argument function keep
-their `EXECUTE` access; only roles that pass a tenant or labels need it on the
-new overload. To restrict it to an application role, commit the `REVOKE` and
-`GRANT` with the install:
+To restrict execution to the application role, apply the grants for both
+signatures in the same transaction as the install.
 
 ```bash
-# Omit both -c lines to keep the default ACL.
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction \
   -f node_modules/@bratsos/workflow-engine/sql/enqueue.sql \
+  -c 'REVOKE EXECUTE ON FUNCTION workflow_engine_enqueue(text, text, text, jsonb, jsonb, integer, text) FROM PUBLIC' \
   -c 'REVOKE EXECUTE ON FUNCTION workflow_engine_enqueue(text, text, text, jsonb, jsonb, integer, text, text, jsonb) FROM PUBLIC' \
+  -c 'GRANT EXECUTE ON FUNCTION workflow_engine_enqueue(text, text, text, jsonb, jsonb, integer, text) TO app_role' \
   -c 'GRANT EXECUTE ON FUNCTION workflow_engine_enqueue(text, text, text, jsonb, jsonb, integer, text, text, jsonb) TO app_role'
 ```
 
-A role that writes the engine tables through column-level grants, rather
-than table-wide `INSERT` and `UPDATE`, also needs two column grants before
-this file is installed or this engine version is deployed.
-Both SQL signatures write these columns, even with NULL tenant and labels.
-The engine writes `workflowRunId` whenever it completes an idempotency key,
-and `tenantId` and `labels` when `run.create` receives them:
+With column-level permissions, include the grants below alongside the
+other columns the function uses. Both signatures write these columns
+even when tenant and labels are NULL. Missing grants can let a replay
+succeed while a new key fails with SQLSTATE `42501`. Table-wide `INSERT`
+on `workflow_runs` and `UPDATE` on `idempotency_keys` cover these columns.
 
 ```sql
 GRANT INSERT ("tenantId", labels) ON workflow_runs TO app_role;
 GRANT UPDATE ("workflowRunId") ON idempotency_keys TO app_role;
 ```
-
-Without them, replays still succeed but a new key fails with SQLSTATE
-`42501`. Table-wide grants need nothing.
-
-On a fresh install, run the same two statements for the seven-argument
-signature `workflow_engine_enqueue(text, text, text, jsonb, jsonb, integer, text)`
-as well. When upgrading, apply the table migrations in the
-[migration guide](../migrations/migrate-0.13-to-1.0.md#tenant-attribution-and-sql-enqueue)
-first.
 
 The same function works on Prisma 8. The call through a Prisma 8 transaction
 is under [Prisma 8](#prisma-8).
@@ -1587,7 +1583,7 @@ workflow_engine_enqueue(
   p_labels             jsonb
 ) RETURNS text
 
--- The released signature. It stores NULL tenant and labels.
+-- The seven-argument form stores NULL tenant and labels.
 workflow_engine_enqueue(
   p_idempotency_key    text,
   p_workflow_id        text,
@@ -1639,59 +1635,19 @@ Requires PostgreSQL 13+ (built-in `gen_random_uuid()`).
 ### Indexes
 
 The schema includes indexes for common query patterns (on the pinned Prisma 8 RC the six with a `DESC` column come from `mixed-order-indexes.sql`):
-- `(status, priority DESC, createdAt)` on `workflow_runs` and `job_queue` - the run claim and the dequeue, `FOR UPDATE SKIP LOCKED`, flat with depth
+- `(status, priority DESC, createdAt)` on `workflow_runs` and `job_queue` - the run claim and the dequeue. PostgreSQL uses `FOR UPDATE SKIP LOCKED`. Delayed, locked and unserved work can still cost extra probes
 - `(createdAt DESC, id DESC)` and its `status`, `workflowId` and `tenantId` prefixes on `workflow_runs` - newest-first listings, keyset paginated
 - `(tenantId, createdAt)`, `(workflowRunId)`, `(createdAt)` and `(textExpiresAt)` on `ai_calls` support attribution and retention
 - `(workflowRunId)` and `(createdAt)` on `idempotency_keys` - run attribution and key age
 - `(definitionVersion)` and `(status, workflowId, definitionVersion)` on `workflow_runs` - version lookups and the version-filtered claim
 - `nextPollAt` - for suspended stage polling (`stage.pollSuspended` reads `SUSPENDED` rows with `nextPollAt <= now`, then claims each by moving `nextPollAt` forward with `expectedVersion`; a custom adapter needs the version guard on `updateStage` for two orchestrators to poll safely)
-- `workflowRunId` / `stageRecordId` - for stage/log/step lookups
-- `dlqAt` on `outbox_events` - the dead-letter view (a partial `WHERE "dlqAt" IS NOT NULL` index is better where you write the migration by hand)
+- `(status, nextPollAt)` on stages, `(stageRecordId, seq)` on steps and `(workflowRunId, createdAt, id)` on logs and annotations support ordered reads
+- `dlqAt` on `outbox_events` - the dead-letter view. Preserve the separate delivery indexes and check the plan with retained history
 
-The 0.13 -> 1.0 guide has the `CREATE INDEX CONCURRENTLY` statements and the measurements behind them.
+See [Query indexes](17-database-performance.md#query-indexes) for the ordered reads, retention predicates and optional prefix lookups. Measure both read and write costs.
 
 ### Job Queue Atomicity
 
-**PostgreSQL** uses `FOR UPDATE SKIP LOCKED` for atomic dequeue:
+Use the shipped queue for production. A simplified select followed by an unconditional update can claim delayed work or replace a newer lease. PostgreSQL uses a priority-ordered locking claim with SKIP LOCKED and UTC database time. SQLite selects an eligible candidate and conditionally updates it with bounded retries. Apply due times, served definitions and concurrency controls before limiting candidates.
 
-```sql
-UPDATE job_queue
-SET status = 'RUNNING', "workerId" = $1,
-    "lockedAt" = now() AT TIME ZONE 'UTC', "startedAt" = now() AT TIME ZONE 'UTC',
-    attempt = attempt + 1
-WHERE id = (
-  SELECT id FROM job_queue
-  WHERE status = 'PENDING'
-    AND ("nextPollAt" IS NULL OR "nextPollAt" <= now() AT TIME ZONE 'UTC')
-    -- plus the `serves` predicate on payload._workflowId / _definitionVersion
-  ORDER BY priority DESC, "createdAt" ASC
-  LIMIT 1
-  FOR UPDATE SKIP LOCKED
-)
-RETURNING id, "workflowRunId", "stageId", priority, attempt, "maxAttempts", payload, "startedAt";
-```
-
-The lease stamps come from the database clock, rendered as naive UTC (so
-`staleLeaseThresholdMs` is a duration measured there, immune to a host whose
-system clock is skewed), and `startedAt` is returned because it is the fence
-the worker hands back -- see "Timestamps" and "Fenced acknowledgements" above.
-
-**SQLite** uses optimistic locking with retry:
-
-```typescript
-// 1. Find PENDING job
-const job = await prisma.jobQueue.findFirst({
-  where: { status: "PENDING" },
-  orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
-});
-
-// 2. Atomically claim it (fails if already claimed)
-const result = await prisma.jobQueue.updateMany({
-  where: { id: job.id, status: "PENDING" },
-  data: { status: "RUNNING", workerId, lockedAt: new Date() },
-});
-
-// 3. If count === 0, another worker claimed it → retry
-```
-
-Both approaches ensure each job is processed by exactly one worker, even with multiple workers competing.
+A job can be delivered again after a crash or expired lease. Pass the original attempt and start stamp back to heartbeat and acknowledgement methods, respect superseded results, and make external effects idempotent. Keep job publication after the workflow transaction commits. For fast paths in custom adapters, see [Database performance](17-database-performance.md).

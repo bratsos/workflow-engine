@@ -95,10 +95,11 @@ and `step.signal`.
 
 ## What the run detail shows
 
-The run detail is the stage timeline plus, per stage, its **step ledger**:
-every durable step with its `kind` (`run`, `wait`, `signal`, `sleep`),
-`status`, `attempt`, lease and deadline (`leaseExpiresAt`, `deadlineAt`),
-its error, and — on `run` steps — the `externalKey` the body was given, so
+The run detail shows the stage timeline and up to 200 durable steps across
+all stages in the **step ledger**. Each step shows its `kind` (`run`,
+`wait`, `signal`, `sleep`), `status`, `attempt`, lease and deadline
+(`leaseExpiresAt`, `deadlineAt`), error and, on `run` steps, the
+`externalKey` the body was given, so
 an operator can search a provider for an orphaned batch or charge without
 the process that made it. Below that: the run's annotations (including the
 engine-written `run.supersededAttempt` and `step.outcome-conflict`), logs
@@ -108,11 +109,9 @@ and the outbox event timeline.
 
 ## Attempts, grouped by stage
 
-A stage that retried used to show only its latest attempt: the stage row
-holds its current status and last error, and a step row holds its last
-state. The run detail now has an **Attempts by stage** section that lists
-every attempt of every stage, built from the events the run's outbox still
-holds: the stage events (`stage:started`, `stage:suspended`,
+The stage row holds its current status and last error. Each step row holds
+its last state. The **Attempts by stage** section reconstructs attempts
+from the events still in the run's outbox, including stage events (`stage:started`, `stage:suspended`,
 `stage:retrying`, `stage:failed`, `stage:completed`) and the run's
 `workflow:created`, `workflow:started`, `workflow:completed`,
 `workflow:failed` and `workflow:cancelled` events:
@@ -162,14 +161,10 @@ The attempt boundaries are:
   after the cancel is cancelled when it tries to record its outcome, with no
   event: that attempt shows *Cancelled* from the stage's record and says no
   event records when it ended.
-- `workflow:started` is written by the first claim and by every redrive
-  (`run.redrive`, `run.rerunFrom`). A run's first start is one of them, except
-  on a run that an earlier release started with `run.transition` dispatched for
-  a pending run before `run.claimPending`: that transition wrote one, started
-  the first group's jobs and left the run `PENDING`, and the claim wrote the
-  second. The page reads that pair as the run's one first
-  start, wherever a job of the first group ran between them. By design it
-  cannot tell that pair from one claim's start followed by one extra
+- `workflow:started` is written when the run starts and on every redrive.
+  If a retained timeline has two starts before the first run end, the
+  page treats this pair as one initial start even when a first-group job
+  ran between them. It cannot tell that pair from one claim's start followed by one extra
   `workflow:started` (which the engine never writes, but SQL could) while
   the run is running: such a run reads as healthy. A third start before a
   run end, or one after a run end that the run's redrive count does not
@@ -223,9 +218,8 @@ The checks against the records, none of which rests on the numbering:
 
 - **The run's events follow the engine's order and agree with the run's
   record.** `workflow:created` comes first; the claim writes one
-  `workflow:started` (two, a transition's and the claim's, with no run end
-  between, when an earlier release's `run.transition` came first; the run is
-  `PENDING` after the first alone); every later `workflow:started` is a redrive and follows
+  `workflow:started`. The reader also accepts the initial pair described above.
+  Every later `workflow:started` is a redrive and follows
   a `workflow:completed`, `workflow:failed` or `workflow:cancelled`, because a
   redrive takes only an ended run; `workflow:completed` comes only while the
   run is running. The redrives found that way must be exactly the run's
@@ -258,9 +252,8 @@ The checks against the records, none of which rests on the numbering:
   by them. Everything else is ordered by sequence.
 - **Only what every store writes alike is read.** The stores differ in one
   field the checks could read: before a stage first starts, the Prisma store
-  has stamped its row's `startedAt` with the time it created the row (when
-  the claim, a transition or a redrive creates it, and on rows written by
-  every earlier release), and the in-memory store leaves it null. So
+  stamps its row's `startedAt` at creation and the in-memory store leaves it
+  null. So
   `startedAt` is compared only after a retained `stage:started` with no
   redrive since, when `job.execute` has stamped it on every store, and a
   stage with no event of its own is read from its status and `attempt`
@@ -290,8 +283,8 @@ that the per-attempt history is unavailable, with the reason:
 - the run's retained events contradict the order the engine writes them in,
   record more redrives than the run's record counts, or end in a state that
   is not the run's status;
-- the reader provides no stage events (a custom `ConsoleReadPort` written
-  before this existed);
+- the reader provides no stage events, for example when a custom
+  `ConsoleReadPort` omits this optional field;
 - the stage's record says it ran, and no lifecycle event of it is retained;
 - the retained events contradict each other (an execution ends with no start
   recorded, or a redrive starts while an execution has no recorded end), or
@@ -332,96 +325,60 @@ measure each statement with no statistics, with statistics of the empty
 table, with current ones, and with stale ones (taken while one run held a
 few rows, then grown), on Postgres by pages read and on SQLite by plan.
 
-The run's other rows are read with plans that hold in the same four states
-and read no other run's rows: every statement reaches its table through an
-index on the run, or on the run's stage ids, whatever the statistics say.
-What a statement costs still depends on how the run's rows lie in the table:
-rows a run writes alone sit together, a few to a page, while runs that work
-at once interleave their rows, up to one page per row. The figures below are
-Postgres pages read (the largest over the four states) with 30,000 and
-90,000 rows of other runs, for a run whose rows are together and for one
-whose rows are interleaved with theirs.
+For subsequent chunks the browser sends
+`stageEventsAfter=N&stageEventsOnly=1&omitRunPayloads=1`. The Prisma reader
+skips the run's input, output, config and metadata columns. The built-in
+readers return null for these fields. A custom reader can ignore the hint.
+The separate event timeline endpoint reads the first retained sequence
+after the cursor and the bounded range starting there in one statement.
+A gap may shorten a page. Resume from its last sequence until a page is empty.
 
-- The stages are read by an index on the run: 9 to 14 pages for 20 stages,
-  27 to 28 for 1,000 stages (215 under stale statistics).
-- The annotations page reads the times of its rows, then its rows, both in
-  the order of the run's `("workflowRunId", "createdAt")` index alone (on
-  Postgres as cursors, which are planned for their first rows; on SQLite by
-  naming the index), so the walk stops at the page: 7 pages for a page of 200
-  together, about 205 interleaved, at either table size. When the page ends
-  inside a group of annotations that share a time (the engine writes one
-  time for every row of a `createMany`), a third statement reads that group's
-  first ids, with the limit of the rows still missing. No index orders a
-  group by id, so the server reads the whole group through the run's index
-  and keeps that many rows: 370 pages and 12 to 31 ms for a group of 30,000,
-  1,219 pages and 38 to 58 ms for 100,000. With statistics taken while the
-  run held a few rows Postgres may read the group through another index on
-  the run, which reads every annotation of the run. The process receives at
-  most a page of rows (and the times of one more), never the group. A single
-  `ORDER BY "createdAt" DESC, id DESC LIMIT n` is planned as a read and sort
-  of every annotation of the run when the statistics expect few of them.
-- No index serves the order of the steps and logs pages without a schema
-  change, so each sorts every step or log of the run, at most one page per
-  row of the run. The logs page reads 18 pages for 1,000 logs together and
-  331 for 30,000; interleaved, 493 to 710 for 1,000 and 651 to 1,270 for
-  30,000. The steps page reads the steps of each stage the stages statement
-  returned (on Postgres one lookup per stage, as a `LATERAL` subquery over
-  the stage ids; on SQLite one lookup per stage through the steps' named
-  `"stageRecordId"` index, the stage ids the outer side of a `CROSS JOIN`):
-  313 to
-  343 pages for 1,000 steps together and 873 to 1,048 interleaved, 2,438 to
-  8,483 for 30,000 together and 12,611 to 19,757 interleaved, 3,003 to 4,003
-  for a run of 1,000 stages. A join to the stages table, which the console
-  used before, was planned as a scan of the whole steps table with no
-  statistics, and for a run of many stages with current ones; on SQLite,
-  with statistics taken while the stages table held one row, as a scan of
-  the stages table for every step. The stage ids go as one parameter (an
-  array on Postgres, a JSON array read by `json_each` on SQLite), so the
-  steps are one statement for a run of any number of stages, past every
-  store's parameter limit (65,535 in Postgres's protocol, 32,767 in Prisma
-  6's query engine, 32,766 in SQLite), and a run detail is at most 18
-  statements on Postgres and 12 on SQLite in its transaction. On SQLite a
-  client's first read also runs the engine's date-storage check, one
-  statement before that transaction (none once the check has seen a stored
-  date for that client object), so a client's first run detail is at most
-  13 statements. In the tests a SQLite run detail took 8 to 11 statements in
-  its transaction, plus the check on a client's first read.
-- After rows are deleted, until a vacuum, a walk of an index also visits the
-  run's deleted entries in its range. That costs at most a page per deleted
-  row of the run, and only when the run has fewer live rows than the walk
-  needs: in the tests, 1,006 pages for a page of annotations of one
-  1,000-row interleaved run that lost 80% of them.
+### How the other run detail queries scale
 
-On SQLite every one of these statements is a `SEARCH` by an index on the run
-or on its stage ids, with no scan of a table, in each state the tests take:
-no statistics, those of empty tables, current ones, those taken while the
-tables held seven rows, and those taken while they held one row, each then
-grown. A run detail of 30,000 steps in 20 stages, beside 6,000 other
-stages, after statistics taken while the stages table held one row, took
-4.4 to 6 s with a join to the stages table and is under a second without
-it. The
-annotations walks are free of a sort. The logs, steps and annotations
-statements name their index (`INDEXED BY`), since statistics taken while
-the tables held a few rows plan a scan of the whole table. Only a full index
-(not partial) whose leading key columns are the statement's, in the default
-collation, is named; a schema without one reads that table unnamed. When a
-named index has gone since the reader looked it up, the read runs again
-without naming one, and the next read looks the indexes up anew.
+A full detail reads every stage in the run. The step, annotation, log and
+event lists each show up to 200 rows and report truncation. One transaction
+keeps the statements on a single connection. On PostgreSQL the reader uses
+up to nineteen statements, including timeouts and cursor management.
+On SQLite the first read also checks the file's date storage and looks up
+usable index names. Reuse the reader when the security context permits it.
 
-The run's rows and its events are read at one moment, so a stage that ends
-between two of the read's statements is never shown as a contradiction: the
-Prisma reader reads in one `REPEATABLE READ` transaction on Postgres (it asks
-the client for the level, as `$transaction`'s `isolationLevel` option, and
-sends no statement of its own that the server could refuse) and one
-transaction on SQLite. Inside a transaction you hand it (the row-level
-security setup) that transaction's isolation decides; at `READ COMMITTED` a
-stage that changes during the read can show as unavailable, naming the
-field, until the next poll reads it at one moment. A custom
-`ConsoleReadPort` should return the run detail as of one moment; one that
-does not gets the same fallback, never a wrong history. A view of one run only ever merges responses to its own
-requests: a response that does not continue what the page holds (a late one,
-or one for another run) changes nothing. Rows missing from what was read keep
-the history unavailable until the page is reloaded.
+- The reader passes all stage ids in one parameter. PostgreSQL uses a
+  `text[]` and a limited lateral lookup per stage in `(stageRecordId, seq)`
+  order. SQLite uses `json_each` outside a `CROSS JOIN` so each stage probes
+  its steps. It looks up each stage's sequence at the page boundary in
+  the covering index and only sorts steps up to that sequence, including
+  ties. Without the ordered index SQLite can sort every matching step. A single parameter avoids bind limits even with tens of
+  thousands of stages.
+- Logs and annotations both use `(workflowRunId, createdAt, id)` indexes.
+  SQLite walks each in reverse to read the page and one extra row, including
+  ties, without a temporary sort on the reference schema. PostgreSQL reads
+  logs through a cursor so it plans for the first rows even when statistics
+  underestimate a large run.
+- PostgreSQL annotation ids must sort bytewise even when the database uses
+  another collation. The reader probes the page's timestamps, then reads
+  the page through the same ordered index. Only if the page ends inside
+  a group with one timestamp does it separately read the first ids of
+  that group in `"C"` order. A large tie group can still require a sort.
+- SQLite names eligible full indexes with `INDEXED BY` to keep stale
+  statistics from turning lookups into scans. It discovers them by leading
+  columns, prefers the ordered indexes and accepts shorter indexes from
+  schemas that lack the full ordering. If a named index disappears, the reader retries without
+  hints and looks up names again on the next read.
+
+These bounds describe the rows returned. Interleaved writes, deleted rows
+awaiting vacuum, the number of stages, stale statistics and row-level
+policies all affect physical reads. The plan tests exercise PostgreSQL with
+`EXPLAIN (ANALYZE, BUFFERS)` and SQLite with `EXPLAIN QUERY PLAN`.
+
+The Prisma reader requests a `REPEATABLE READ` transaction for a run
+detail on PostgreSQL. SQLite gives one snapshot per transaction. When you
+pass a transaction client, the isolation level you chose decides what the
+reader sees. Use repeatable read so a stage completing during the read
+does not appear to contradict its events. A custom `ConsoleReadPort`
+should also return one consistent snapshot. The page marks inconsistent
+history unavailable until a later refresh. It only merges responses that
+continue the same run's history. A gap in events already read keeps the
+history unavailable until the page is reloaded.
 
 ## Delivering a signal
 
@@ -442,14 +399,13 @@ an unknown run or stage is a 404, a step that is not a pending signal is a
 
 ## Redriving a run
 
-*Rerun* dispatches `run.redrive`, not the deprecated `run.rerunFrom`, so a
-`CANCELLED` run can be redriven and the superseded attempt is archived
-rather than deleted. The request takes `from: { kind: "lastFailure" |
+*Rerun* dispatches `run.redrive`, which accepts a `CANCELLED` run and
+archives the superseded attempt. The request takes `from: { kind: "lastFailure" |
 "start" | "stage" }` (`fromStageId` still means "from this stage"), and
 `definitionVersion: "latest"` or a registered version; a malformed `from` is
 a 400 rather than a silent fall back to one mode. The UI offers *Redrive on
-latest version* on any run carrying a pinned version. The action name is
-still `run.rerun`, so an existing `authorize` keeps matching.
+latest version* on any run carrying a pinned version. Use the action name
+`run.rerun` in your `authorize` callback.
 
 ![A support-triage run that failed on a CRM outage and completed after one redrive: the header shows the redrive count](/img/console/run-redriven.png)
 
@@ -531,8 +487,19 @@ is what an operator needs before deciding whether to redrive onto
 The console's list views are "newest first, optionally narrowed", paged on
 a `(createdAt, id)` keyset. The reference schema carries the composite
 indexes for exactly those orderings — see
-[Prisma setup](../persistence/prisma-setup.md). Without them the runs list
-sequentially scans `workflow_runs`. The rendered Prisma 8.0.1 contract includes the descending indexes. Only the pinned PostgreSQL release candidate needs [`mixed-order-indexes.sql`](../persistence/prisma-setup.md#the-mixed-order-indexes).
+[Prisma setup](../persistence/prisma-setup.md). Check the
+[query indexes](../persistence/database-performance.md#query-indexes)
+for stages, steps, logs and annotations.
+Additional filters may still require scanning or sorting candidates.
+The rendered Prisma 8.0.1 contract includes the descending indexes.
+Only the pinned PostgreSQL release candidate needs
+[`mixed-order-indexes.sql`](../persistence/prisma-setup.md#the-mixed-order-indexes).
+
+Check queue and cost queries separately from run lists. Queue health
+uses one statement for counts, oldest pending job, oldest lease and overdue
+polls. The counts still cover all retained jobs. Cost reports aggregate
+every run in the selected window. Shorten date ranges or raise
+`pollIntervalMs` on busy installations.
 
 There is deliberately no total count and no page numbers: counting a large
 run table is the expensive query the console exists to avoid issuing. On
